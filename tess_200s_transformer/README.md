@@ -265,6 +265,17 @@ python evaluate.py --output-dir runs/run1
 
 Outputs: `metrics.json`, `scores_test.csv`, `roc.png`, `pr.png`, `score_histogram.png`.
 
+**Breaking results down** (`analyze.py`, after `evaluate.py` with the same `--checkpoint`): recall
+for planets, and the wrongly-flagged rate for eclipsing binaries, false positives and non-transit
+light curves, split by the dip's signal-to-noise ratio, the number of transits in the sector, the
+measured depth, star brightness, and how much of the input is repeat padding; plus planet-vs-EB
+AUC within each SNR bin. It joins the test scores with the labeling details stored in the dataset
+repo under `label_details/` (SNR and transit counts describe the catalog signal behind each label).
+
+```bash
+python analyze.py --output-dir runs/run2 --checkpoint runs/run2/best_pr.pt
+```
+
 `predict.py` scores any light curves already preprocessed like the training set (for example the
 test split) and writes a CSV sorted by score.
 
@@ -340,6 +351,7 @@ tess_200s_transformer/
 |-- requirements.txt
 |-- train.py                training loop with balanced batches, checkpoints and resume
 |-- evaluate.py             test-set metrics and plots
+|-- analyze.py              test performance by SNR, number of transits, depth, brightness
 |-- predict.py              score light curves already preprocessed like the training set
 |-- search.py               score all 4.16M raw light curves, streaming file by file
 |-- candidates.py           remove known objects, re-score from MAST, rank, plot
