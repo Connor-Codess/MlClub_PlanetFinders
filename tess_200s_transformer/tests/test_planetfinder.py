@@ -98,3 +98,31 @@ def test_metrics():
     m = binary_metrics(targets, scores)
     assert m["auc_roc"] == pytest.approx(0.75)
     assert 0.0 < best_f1_threshold(targets, scores) <= 0.8
+
+
+def test_preprocess_matches_training_build():
+    """The search preprocessing must reproduce the training-set preprocessing exactly."""
+    pytest.importorskip("boto3")
+    pytest.importorskip("astropy")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "data_pipeline"))
+    import tess_200s_build_train as build
+    from planetfinder.preprocess import preprocess
+
+    rng = np.random.default_rng(3)
+    for n, length in ((12000, 11585), (9000, 11585), (1500, 2000)):
+        arrays = {
+            "time": np.cumsum(np.full(n, 200 / 86400)) + 3000,
+            "flux": 1000 + rng.normal(0, 2, n),
+            "background": 50 + rng.normal(0, 1, n),
+            "col": 1000 + rng.normal(0, 0.01, n),
+            "row": 1500 + rng.normal(0, 0.01, n),
+            "quality": np.where(rng.random(n) < 0.05, 4096, 0),
+        }
+        arrays["flux"][::997] += 400  # spikes
+        arrays["flux"][rng.random(n) < 0.02] = np.nan
+        expected, n_real_expected, t_expected = build.preprocess({k: v.copy() for k, v in arrays.items()}, length)
+        x, n_real, t_kept = preprocess({k: v.copy() for k, v in arrays.items()}, length)
+        for c, name in enumerate(("flux", "centroid", "background")):
+            np.testing.assert_array_equal(x[c], expected[name])
+        assert n_real == n_real_expected
+        np.testing.assert_array_equal(t_kept, t_expected)

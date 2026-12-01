@@ -6,7 +6,9 @@ transiting exoplanet. It adapts the model of
 data from Sectors 1-26, to the newer **200-second** full-frame-image data from **Sectors 56-81**,
 used at full resolution (no binning).
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Connor-Codess/MlClub_PlanetFinders/blob/tess-200s-transformer/tess_200s_transformer/colab_train.ipynb)
+Train: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Connor-Codess/MlClub_PlanetFinders/blob/tess-200s-transformer/tess_200s_transformer/colab_train.ipynb)
+
+Search for new candidates: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Connor-Codess/MlClub_PlanetFinders/blob/tess-200s-transformer/tess_200s_transformer/colab_search.ipynb)
 
 **Contents**
 1. [The idea in one minute](#the-idea-in-one-minute)
@@ -15,11 +17,12 @@ used at full resolution (no binning).
 4. [The model](#the-model)
 5. [Training](#training)
 6. [Evaluation](#evaluation)
-7. [What we changed from the paper](#what-we-changed-from-the-paper)
-8. [Repository layout](#repository-layout)
-9. [Recreating everything from scratch](#recreating-everything-from-scratch)
-10. [Known limitations](#known-limitations)
-11. [References](#references)
+7. [Searching for new planets](#searching-for-new-planets)
+8. [What we changed from the paper](#what-we-changed-from-the-paper)
+9. [Repository layout](#repository-layout)
+10. [Recreating everything from scratch](#recreating-everything-from-scratch)
+11. [Known limitations](#known-limitations)
+12. [References](#references)
 
 ---
 
@@ -251,9 +254,54 @@ python evaluate.py --output-dir runs/run1
 
 Outputs: `metrics.json`, `scores_test.csv`, `roc.png`, `pr.png`, `score_histogram.png`.
 
-**Searching for new planets.** `predict.py` scores any light curves preprocessed the same way and
-writes a CSV sorted by score. The labeled light curves are about 1% of the 4.16 million, so a
-search over all of them is mostly data the model has never seen.
+`predict.py` scores any light curves already preprocessed like the training set (for example the
+test split) and writes a CSV sorted by score.
+
+---
+
+## Searching for new planets
+
+The labeled light curves are about 1% of the 4.16 million, so a search over all of them is mostly
+data the model has never seen. Open `colab_search.ipynb` (badge at the top), or:
+
+```bash
+python search.py --checkpoint runs/run1/best.pt --output-dir search/run1
+python candidates.py --search-dir search/run1 --run-dir runs/run1 --checkpoint runs/run1/best.pt
+```
+
+**Why there is no "search dataset".** Preprocessed like the training set, all 4.16 million light
+curves would be about 290 GB (3 x 11,585 x 2 bytes each). Instead `search.py` streams the raw
+dataset one file (about 10,000 light curves) at a time: download, preprocess, score on the GPU,
+keep the scores, delete the file, while the next file downloads in the background. Finished files
+are skipped on a rerun, so it resumes after a disconnect.
+
+**Matching the training input exactly.** A light curve has to be preprocessed exactly like the
+training set, with the same length (11,585, read from the training dataset's README), or its score
+means nothing. `planetfinder/preprocess.py` is a line-for-line copy of the training-set
+preprocessing, and a unit test checks that both give identical output. One subtlety: the raw
+Hugging Face dataset stores the centroid columns as float32, while the original MAST files (which
+the training set was built from) store them as float64. Flux and background match exactly; the
+centroid series differs by up to about 0.01 on the [-1, 1] scale, well below the noise added
+during training. So the search screens everything from the fast Hugging Face copy, and
+`candidates.py` re-scores every promising light curve of an unknown star from the original MAST
+files, so the final ranking uses exactly the training-time input.
+
+**From scores to candidates** (`candidates.py`):
+1. Known objects are marked and excluded: ExoFOP TOIs of any disposition, NASA Exoplanet Archive
+   confirmed planets, and TESS-EBs eclipsing binaries.
+2. Light curves of unknown stars scoring within 0.1 of the threshold are re-scored from MAST.
+3. Each star's sectors are combined: highest score, and how many sectors scored above the threshold
+   (chosen on validation by `evaluate.py`). A signal in several sectors is far more convincing
+   than one in a single sector.
+4. The list is ranked by number of flagged sectors, then score, and the top candidates' light
+   curves are plotted.
+
+As a sanity check it reports what fraction of known planet hosts were flagged. Candidates still need
+vetting before they mean anything: the paper followed the model with a period search (BLS), a
+radius estimate from the transit depth, a centroid-offset check, and human review.
+
+Outputs in the search folder: `scores/` (one score per light curve), `top/` (preprocessed arrays of
+the highest scorers), `exact_scores.csv`, `candidates.csv`, `candidate_plots/`.
 
 ---
 
@@ -281,13 +329,18 @@ tess_200s_transformer/
 |-- requirements.txt
 |-- train.py                training loop with balanced batches, checkpoints and resume
 |-- evaluate.py             test-set metrics and plots
-|-- predict.py              score any preprocessed light curves
+|-- predict.py              score light curves already preprocessed like the training set
+|-- search.py               score all 4.16M raw light curves, streaming file by file
+|-- candidates.py           remove known objects, re-score from MAST, rank, plot
+|-- colab_search.ipynb      run the search on Google Colab
 |-- planetfinder/
 |   |-- config.py           every setting, with the paper's values where given
 |   |-- data.py             loading the dataset, balanced batch sampler
 |   |-- augment.py          training augmentations
 |   |-- model.py            the transformer
 |   |-- metrics.py          AUC-ROC, PR-AUC, F1, threshold choice, per-label summary
+|   |-- preprocess.py       the training-set preprocessing, shared with the search
+|   |-- mast.py             read original light-curve files from the public MAST bucket
 |   `-- inference.py        device and precision selection, scoring, checkpoint I/O
 |-- data_pipeline/          the scripts that built the dataset (see its README)
 `-- tests/                  unit tests: python -m pytest tests
