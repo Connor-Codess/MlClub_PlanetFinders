@@ -1,0 +1,100 @@
+"""Unit tests. Run from tess_200s_transformer/ with: python -m pytest tests"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from planetfinder.augment import Augmenter, mirror, roll, split_and_swap  # noqa: E402
+from planetfinder.data import (BalancedBatchSampler, LightCurveDataset, group_indices,  # noqa: E402
+                               load_split)
+from planetfinder.metrics import best_f1_threshold, binary_metrics  # noqa: E402
+from planetfinder.model import PlanetTransformer, token_count  # noqa: E402
+
+LENGTH = 1000
+
+
+def aligned_input(length: int = LENGTH) -> np.ndarray:
+    """Channels that are fixed functions of channel 0, so misalignment is detectable."""
+    base = np.arange(length, dtype=np.float32)
+    return np.stack([base, 2 * base, 3 * base])
+
+
+@pytest.mark.parametrize("fn", [roll, split_and_swap])
+def test_time_augmentations_keep_channels_aligned(fn):
+    rng = np.random.default_rng(0)
+    out = fn(aligned_input(), rng)
+    assert out.shape == (3, LENGTH)
+    np.testing.assert_array_equal(out[1], 2 * out[0])
+    np.testing.assert_array_equal(out[2], 3 * out[0])
+    np.testing.assert_array_equal(np.sort(out[0]), np.arange(LENGTH))
+
+
+def test_mirror_reverses_time():
+    out = mirror(aligned_input())
+    np.testing.assert_array_equal(out[0], np.arange(LENGTH)[::-1])
+
+
+def test_augmenter_preserves_shape():
+    rng = np.random.default_rng(1)
+    aug = Augmenter(prob=1.0)
+    for _ in range(20):
+        assert aug(aligned_input(), rng).shape == (3, LENGTH)
+
+
+def test_model_output_shape_and_tokens():
+    model = PlanetTransformer(d_model=32, n_layers=1, n_heads=2, ff_dim=64)
+    x = torch.randn(4, 3, 11268)
+    assert model(x).shape == (4,)
+    assert token_count(11268) == 1409
+
+
+def test_balanced_sampler_draws_equal_groups():
+    labels = np.array(["planet"] * 10 + ["eclipsing_binary"] * 30 + ["false_positive"] * 5 + ["non_transit"] * 500)
+    groups = group_indices(labels, {"planet": ["planet"], "eclipsing": ["eclipsing_binary", "false_positive"],
+                                    "non_transit": ["non_transit"]})
+    sampler = BalancedBatchSampler(groups, batch_size=30, iterations=5, seed=0)
+    batches = list(sampler)
+    assert len(batches) == 5
+    for batch in batches:
+        counts = {g: int(np.isin(batch, idx).sum()) for g, idx in groups.items()}
+        assert counts == {"planet": 10, "eclipsing": 10, "non_transit": 10}
+    sampler.set_epoch(0, start_iteration=3)
+    assert list(sampler) == batches[3:]
+
+
+def test_load_split_roundtrip(tmp_path):
+    n, length = 7, 50
+    rng = np.random.default_rng(0)
+    series = {name: [rng.uniform(-1, 1, length).astype(np.float16) for _ in range(n)]
+              for name in ("flux", "centroid", "background")}
+    table = pa.table({
+        "tic_id": pa.array(np.arange(n), pa.int64()),
+        "sector": pa.array(np.full(n, 74), pa.int16()),
+        "label": pa.array(["planet", "non_transit", "eclipsing_binary", "false_positive",
+                           "non_transit", "planet", "non_transit"]),
+        "n_real": pa.array(np.full(n, length), pa.int32()),
+        **{name: pa.array([list(v) for v in vals], pa.list_(pa.float16())) for name, vals in series.items()},
+    })
+    (tmp_path / "data").mkdir()
+    pq.write_table(table, tmp_path / "data" / "train-00000-of-00001.parquet")
+    split = load_split(str(tmp_path), "train")
+    assert split.x.shape == (n, 3, length) and split.x.dtype == np.float16
+    np.testing.assert_array_equal(split.x[3, 1], series["centroid"][3])
+    x, y = LightCurveDataset(split)[0]
+    assert x.dtype == torch.float32 and float(y) == 1.0
+
+
+def test_metrics():
+    targets = np.array([0, 0, 1, 1])
+    scores = np.array([0.1, 0.4, 0.35, 0.8])
+    m = binary_metrics(targets, scores)
+    assert m["auc_roc"] == pytest.approx(0.75)
+    assert 0.0 < best_f1_threshold(targets, scores) <= 0.8
