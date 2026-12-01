@@ -76,6 +76,8 @@ def main() -> int:
     start_time = time.time()
     device = get_device()
     dtype = amp_dtype(device)
+    torch.backends.cuda.matmul.allow_tf32 = True  # faster float32 matmuls on A100/L4; no effect on T4
+    torch.backends.cudnn.allow_tf32 = True
     log(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)}), mixed precision {dtype}"
                                if device.type == "cuda" else " (training on CPU is only practical for --smoke)"))
 
@@ -119,7 +121,9 @@ def main() -> int:
     if resume_payload is not None:
         model.load_state_dict(resume_payload["model"])
         optimizer.load_state_dict(resume_payload["optimizer"])
-        scaler.load_state_dict(resume_payload["scaler"])
+        if resume_payload["scaler"] and scaler.is_enabled():
+            # Skipped when switching between GPU types: float16 uses a loss scaler, bfloat16 does not.
+            scaler.load_state_dict(resume_payload["scaler"])
         state = resume_payload["state"]
         del resume_payload
 
