@@ -229,8 +229,14 @@ in a 12-hour session. The log prints the real speed after the first steps and an
 epochs fit in `--max-hours` after the first epoch. The paper's full 200 epochs took about 30 hours
 on their hardware; plan on several sessions or a faster GPU for a full run.
 
-**Outputs** in `--output-dir`: `last.pt`, `best.pt`, `history.csv` (one row of metrics per epoch),
-`config.json`.
+**Outputs** in `--output-dir`: `last.pt`, `best.pt` (best validation AUC-ROC), `best_pr.pt` (best
+validation PR-AUC), `history.csv` (one row of metrics per epoch), `config.json`.
+
+**Two "best" checkpoints.** AUC-ROC (the paper's metric) and PR-AUC often peak at different epochs.
+PR-AUC is dominated by the model's most confident predictions, which is what a search looks at, so
+it is kept separately. Pick between them on validation (both store their validation metrics), then
+evaluate the chosen one on test once: `python evaluate.py --output-dir runs/run1 --checkpoint
+runs/run1/best_pr.pt` writes `metrics_best_pr.json` and matching plots next to the `best.pt` ones.
 
 ---
 

@@ -6,7 +6,7 @@ applied unchanged to the test split, so the test numbers are not tuned on test d
 Example:
     python evaluate.py --output-dir runs/run1
 
-Writes to --output-dir:
+Writes to --output-dir (with a suffix such as _best_pr when --checkpoint is not best.pt):
     metrics.json            test metrics at 0.5 and at the validation-chosen threshold, per-label summary,
                             and AUC-ROC of planets against each kind of non-planet separately
     scores_test.csv         one score per test light curve
@@ -34,7 +34,8 @@ from planetfinder.metrics import (auc_by_negative_label, best_f1_threshold, bina
                                   per_label_summary)
 
 
-def plot_curves(targets: np.ndarray, scores: np.ndarray, labels: np.ndarray, threshold: float, out: Path) -> None:
+def plot_curves(targets: np.ndarray, scores: np.ndarray, labels: np.ndarray, threshold: float, out: Path,
+                suffix: str = "") -> None:
     fpr, tpr, _ = roc_curve(targets, scores)
     plt.figure(figsize=(5, 5))
     plt.plot(fpr, tpr, lw=2)
@@ -43,7 +44,7 @@ def plot_curves(targets: np.ndarray, scores: np.ndarray, labels: np.ndarray, thr
     plt.ylabel("True positive rate (planet recall)")
     plt.title("ROC curve, test set")
     plt.tight_layout()
-    plt.savefig(out / "roc.png", dpi=150)
+    plt.savefig(out / f"roc{suffix}.png", dpi=150)
     plt.close()
 
     precision, recall, _ = precision_recall_curve(targets, scores)
@@ -53,7 +54,7 @@ def plot_curves(targets: np.ndarray, scores: np.ndarray, labels: np.ndarray, thr
     plt.ylabel("Precision")
     plt.title("Precision-recall curve, test set")
     plt.tight_layout()
-    plt.savefig(out / "pr.png", dpi=150)
+    plt.savefig(out / f"pr{suffix}.png", dpi=150)
     plt.close()
 
     plt.figure(figsize=(7, 4))
@@ -67,14 +68,15 @@ def plot_curves(targets: np.ndarray, scores: np.ndarray, labels: np.ndarray, thr
     plt.legend()
     plt.title("Score distribution by label, test set")
     plt.tight_layout()
-    plt.savefig(out / "score_histogram.png", dpi=150)
+    plt.savefig(out / f"score_histogram{suffix}.png", dpi=150)
     plt.close()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output-dir", required=True, help="training folder containing best.pt")
-    parser.add_argument("--checkpoint", default=None, help="default: <output-dir>/best.pt")
+    parser.add_argument("--checkpoint", default=None,
+                        help="default: <output-dir>/best.pt; e.g. best_pr.pt writes metrics_best_pr.json etc.")
     parser.add_argument("--data", default=None, help="dataset id or local folder (default: from the checkpoint)")
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--max-rows", type=int, default=0)
@@ -83,10 +85,12 @@ def main() -> int:
 
     out = Path(args.output_dir)
     device = get_device()
-    model, cfg, payload = load_model(Path(args.checkpoint or out / "best.pt"), device)
+    checkpoint = Path(args.checkpoint or out / "best.pt")
+    suffix = "" if checkpoint.stem == "best" else f"_{checkpoint.stem}"
+    model, cfg, payload = load_model(checkpoint, device)
     data = args.data or cfg.data
     cache_dir = args.cache_dir or cfg.cache_dir
-    print(f"Evaluating checkpoint from epoch {payload.get('epoch')} on {device}", flush=True)
+    print(f"Evaluating {checkpoint.name} (epoch {payload.get('epoch')}) on {device}", flush=True)
 
     val = load_split(data, "validation", cache_dir, args.max_rows)
     test = load_split(data, "test", cache_dir, args.max_rows)
@@ -107,10 +111,11 @@ def main() -> int:
         "validation_auc_by_negative_label": auc_by_negative_label(val.label, val_scores, cfg.positive_label),
         "validation_at_validation_threshold": binary_metrics(val_targets, val_scores, threshold),
     }
-    (out / "metrics.json").write_text(json.dumps(results, indent=2))
+    results["checkpoint"] = checkpoint.name
+    (out / f"metrics{suffix}.json").write_text(json.dumps(results, indent=2))
     pd.DataFrame({"tic_id": test.tic_id, "sector": test.sector, "label": test.label,
-                  "score": test_scores}).to_csv(out / "scores_test.csv", index=False)
-    plot_curves(test_targets, test_scores, test.label, threshold, out)
+                  "score": test_scores}).to_csv(out / f"scores_test{suffix}.csv", index=False)
+    plot_curves(test_targets, test_scores, test.label, threshold, out, suffix)
 
     m = results["test_at_validation_threshold"]
     print(f"Test AUC-ROC {m['auc_roc']:.4f}, PR-AUC {m['pr_auc']:.4f}, "
@@ -122,7 +127,7 @@ def main() -> int:
     print("Test AUC-ROC of planets against each kind of non-planet:")
     for name, auc in results["test_auc_by_negative_label"].items():
         print(f"  {name:32s} {auc:.4f}")
-    print(f"Saved metrics.json, scores_test.csv and plots to {out}")
+    print(f"Saved metrics{suffix}.json, scores_test{suffix}.csv and plots to {out}")
     return 0
 
 

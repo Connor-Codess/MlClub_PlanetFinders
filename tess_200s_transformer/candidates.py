@@ -134,8 +134,10 @@ def main() -> int:
 
     search = Path(args.search_dir)
     threshold = args.threshold
-    if threshold is None and args.run_dir and (Path(args.run_dir) / "metrics.json").exists():
-        threshold = json.loads((Path(args.run_dir) / "metrics.json").read_text())["validation_threshold"]
+    stem = Path(args.checkpoint).stem if args.checkpoint else "best"
+    metrics_file = Path(args.run_dir or ".") / ("metrics.json" if stem == "best" else f"metrics_{stem}.json")
+    if threshold is None and args.run_dir and metrics_file.exists():
+        threshold = json.loads(metrics_file.read_text())["validation_threshold"]
     threshold = 0.5 if threshold is None else threshold
 
     scores = pd.concat([pd.read_parquet(p) for p in sorted((search / "scores").glob("*.parquet"))],

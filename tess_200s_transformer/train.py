@@ -9,6 +9,7 @@ Examples:
 Outputs in --output-dir:
     last.pt       resumable checkpoint (model, optimizer, progress), saved every --checkpoint-every steps
     best.pt       model with the best validation AUC-ROC so far
+    best_pr.pt    model with the best validation PR-AUC so far (the metric closest to search quality)
     history.csv   one row of metrics per epoch
     config.json   the settings used
 """
@@ -66,7 +67,17 @@ def parse_args() -> tuple[Config, argparse.Namespace]:
 
 def build_state(cfg: Config) -> dict:
     return {"epoch": 0, "step_in_epoch": 0, "global_step": 0, "lr_base": cfg.lr,
-            "best_score": -math.inf, "epochs_since_best": 0, "plateau_count": 0}
+            "best_score": -math.inf, "best_pr": -math.inf, "epochs_since_best": 0, "plateau_count": 0}
+
+
+def previous_best_pr(history: Path) -> float:
+    """Highest validation PR-AUC logged so far, or -inf if there is no history."""
+    if not history.exists():
+        return -math.inf
+    with open(history, newline="") as fh:
+        values = [float(row["val_pr_auc"]) for row in csv.DictReader(fh) if row.get("val_pr_auc")]
+    values = [v for v in values if not math.isnan(v)]
+    return max(values) if values else -math.inf
 
 
 def main() -> int:
@@ -81,7 +92,7 @@ def main() -> int:
     log(f"Device: {device}" + (f" ({torch.cuda.get_device_name(0)}), mixed precision {dtype}"
                                if device.type == "cuda" else " (training on CPU is only practical for --smoke)"))
 
-    last_path, best_path = out / "last.pt", out / "best.pt"
+    last_path, best_path, best_pr_path = out / "last.pt", out / "best.pt", out / "best_pr.pt"
     resume_payload = None
     if args.resume and last_path.exists():
         resume_payload = torch.load(last_path, map_location="cpu", weights_only=False)
@@ -126,6 +137,12 @@ def main() -> int:
             scaler.load_state_dict(resume_payload["scaler"])
         state = resume_payload["state"]
         del resume_payload
+    if "best_pr" not in state:
+        # Runs started before best_pr.pt existed: only save it for a PR-AUC above anything already
+        # logged, so it always holds the best PR-AUC model the run has produced.
+        state["best_pr"] = previous_best_pr(out / "history.csv")
+        if state["best_pr"] > -math.inf:
+            log(f"Best PR-AUC so far in history.csv: {state['best_pr']:.4f}; best_pr.pt is saved when it is beaten")
 
     def checkpoint() -> None:
         save_checkpoint(last_path, {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
@@ -196,10 +213,16 @@ def main() -> int:
             state["plateau_count"] = 0
             save_checkpoint(best_path, {"model": model.state_dict(), "config": cfg.to_dict(),
                                         "epoch": state["epoch"] + 1, "val_metrics": metrics,
-                                        "val_best_threshold": threshold})
+                                        "val_best_threshold": threshold, "selected_by": "auc_roc"})
         else:
             state["epochs_since_best"] += 1
             state["plateau_count"] += 1
+        pr_improved = not math.isnan(metrics["pr_auc"]) and metrics["pr_auc"] > state["best_pr"] + 1e-4
+        if pr_improved:
+            state["best_pr"] = metrics["pr_auc"]
+            save_checkpoint(best_pr_path, {"model": model.state_dict(), "config": cfg.to_dict(),
+                                           "epoch": state["epoch"] + 1, "val_metrics": metrics,
+                                           "val_best_threshold": threshold, "selected_by": "pr_auc"})
             if state["plateau_count"] >= cfg.lr_patience:
                 state["lr_base"] *= cfg.lr_factor
                 state["plateau_count"] = 0
@@ -220,7 +243,8 @@ def main() -> int:
             writer.writerow(row)
         log(f"Epoch {row['epoch']}/{cfg.epochs}: train loss {row['train_loss']:.4f}, "
             f"val AUC-ROC {metrics['auc_roc']:.4f}, PR-AUC {metrics['pr_auc']:.4f}, F1@0.5 {metrics['f1']:.3f}, "
-            f"best F1 {best_f1:.3f} @ {threshold:.2f}, {epoch_minutes:.1f} min" + ("  [new best]" if improved else ""))
+            f"best F1 {best_f1:.3f} @ {threshold:.2f}, {epoch_minutes:.1f} min" + ("  [new best]" if improved else "")
+            + ("  [new best PR-AUC]" if pr_improved else ""))
         if state["epoch"] == 0 and cfg.max_hours > 0:
             elapsed = (time.time() - start_time) / 3600
             per_epoch = epoch_minutes / 60

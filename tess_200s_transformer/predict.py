@@ -37,7 +37,8 @@ def main() -> int:
     device = get_device()
     model, cfg, _ = load_model(Path(args.checkpoint), device)
     threshold = args.threshold
-    metrics_path = Path(args.checkpoint).parent / "metrics.json"
+    stem = Path(args.checkpoint).stem
+    metrics_path = Path(args.checkpoint).parent / ("metrics.json" if stem == "best" else f"metrics_{stem}.json")
     if threshold is None and metrics_path.exists():
         threshold = json.loads(metrics_path.read_text())["validation_threshold"]
     threshold = 0.5 if threshold is None else threshold
