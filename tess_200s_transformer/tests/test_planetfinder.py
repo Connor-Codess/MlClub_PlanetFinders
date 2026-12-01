@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from planetfinder.augment import Augmenter, mirror, roll, split_and_swap  # noqa: E402
 from planetfinder.data import (BalancedBatchSampler, LightCurveDataset, group_indices,  # noqa: E402
                                load_split)
-from planetfinder.metrics import best_f1_threshold, binary_metrics  # noqa: E402
+from planetfinder.metrics import auc_by_negative_label, best_f1_threshold, binary_metrics  # noqa: E402
 from planetfinder.model import PlanetTransformer, token_count  # noqa: E402
 
 LENGTH = 1000
@@ -126,3 +126,11 @@ def test_preprocess_matches_training_build():
             np.testing.assert_array_equal(x[c], expected[name])
         assert n_real == n_real_expected
         np.testing.assert_array_equal(t_kept, t_expected)
+
+
+def test_auc_by_negative_label():
+    labels = np.array(["planet", "planet", "eclipsing_binary", "eclipsing_binary", "non_transit", "non_transit"])
+    scores = np.array([0.9, 0.6, 0.7, 0.5, 0.1, 0.2])
+    out = auc_by_negative_label(labels, scores)
+    assert out["planet_vs_non_transit"] == pytest.approx(1.0)
+    assert out["planet_vs_eclipsing_binary"] == pytest.approx(0.75)

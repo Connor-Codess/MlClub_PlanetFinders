@@ -7,7 +7,8 @@ Example:
     python evaluate.py --output-dir runs/run1
 
 Writes to --output-dir:
-    metrics.json            test metrics at 0.5 and at the validation-chosen threshold, per-label summary
+    metrics.json            test metrics at 0.5 and at the validation-chosen threshold, per-label summary,
+                            and AUC-ROC of planets against each kind of non-planet separately
     scores_test.csv         one score per test light curve
     roc.png, pr.png         ROC and precision-recall curves
     score_histogram.png     score distribution for each label
@@ -29,7 +30,8 @@ from sklearn.metrics import precision_recall_curve, roc_curve  # noqa: E402
 
 from planetfinder.data import load_split  # noqa: E402
 from planetfinder.inference import get_device, load_model, score_split  # noqa: E402
-from planetfinder.metrics import best_f1_threshold, binary_metrics, per_label_summary  # noqa: E402
+from planetfinder.metrics import (auc_by_negative_label, best_f1_threshold, binary_metrics,  # noqa: E402
+                                  per_label_summary)
 
 
 def plot_curves(targets: np.ndarray, scores: np.ndarray, labels: np.ndarray, threshold: float, out: Path) -> None:
@@ -101,6 +103,8 @@ def main() -> int:
         "test_at_0.5": binary_metrics(test_targets, test_scores, 0.5),
         "test_at_validation_threshold": binary_metrics(test_targets, test_scores, threshold),
         "test_per_label": per_label_summary(test.label, test_scores, threshold),
+        "test_auc_by_negative_label": auc_by_negative_label(test.label, test_scores, cfg.positive_label),
+        "validation_auc_by_negative_label": auc_by_negative_label(val.label, val_scores, cfg.positive_label),
         "validation_at_validation_threshold": binary_metrics(val_targets, val_scores, threshold),
     }
     (out / "metrics.json").write_text(json.dumps(results, indent=2))
@@ -115,6 +119,9 @@ def main() -> int:
     for label, s in results["test_per_label"].items():
         print(f"  {label:18s} n={s['count']:6d}  mean score {s['mean_score']:.3f}  "
               f"flagged as planet {s['flagged_fraction']:.1%}")
+    print("Test AUC-ROC of planets against each kind of non-planet:")
+    for name, auc in results["test_auc_by_negative_label"].items():
+        print(f"  {name:32s} {auc:.4f}")
     print(f"Saved metrics.json, scores_test.csv and plots to {out}")
     return 0
 

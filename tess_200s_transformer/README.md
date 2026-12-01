@@ -248,6 +248,11 @@ python evaluate.py --output-dir runs/run1
 - **F1, precision, recall** at a threshold. The threshold is chosen on the **validation** split
   (the one maximizing F1), then applied unchanged to test, so test results are not tuned on test
   data.
+- **AUC-ROC by kind of non-planet**: planets vs eclipsing binaries, vs false positives, and vs
+  non-transit light curves, each computed separately. The overall AUC is dominated by the
+  non-transit light curves (84% of the negatives), which are the easy case: every labeled planet
+  has a clearly visible dip, and a flat light curve does not. Planets vs eclipsing binaries, which
+  both have dips, is the hard part and the number to watch.
 - **Per-label summary**: for each label, its mean score and the fraction flagged as planets. For
   planets this is recall; for EBs, false positives and non-transit light curves it is the
   fraction that fools the model. This shows what the model confuses.

@@ -31,6 +31,26 @@ def best_f1_threshold(targets: np.ndarray, scores: np.ndarray) -> float:
     return float(thresholds[int(np.argmax(f1[:-1]))])
 
 
+def auc_by_negative_label(labels: np.ndarray, scores: np.ndarray, positive_label: str = "planet") -> dict:
+    """AUC-ROC of planets against each kind of non-planet separately.
+
+    The overall AUC is dominated by whichever negative class is most common (non-transit light
+    curves), which are the easiest to tell apart from planets. Planets vs eclipsing binaries is the
+    hard part, so it needs its own number.
+    """
+    labels = np.asarray(labels)
+    positive = scores[labels == positive_label]
+    out = {}
+    for label in np.unique(labels):
+        if label == positive_label:
+            continue
+        negative = scores[labels == label]
+        if len(positive) and len(negative):
+            targets = np.concatenate([np.ones(len(positive)), np.zeros(len(negative))])
+            out[f"{positive_label}_vs_{label}"] = float(roc_auc_score(targets, np.concatenate([positive, negative])))
+    return out
+
+
 def per_label_summary(labels: np.ndarray, scores: np.ndarray, threshold: float) -> dict:
     """For each label: how many rows, their mean score, and the fraction flagged as planets.
 
