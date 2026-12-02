@@ -248,7 +248,11 @@ def planet_radius_rj(depth: float, star: dict):
 
 
 def stellar_parameters(tics: list[int], log=print) -> pd.DataFrame:
-    """TIC radius, contamination and Gaia DR3 RV error and radius, one row per TIC."""
+    """TIC radius and contamination, plus Gaia DR3 RV error and radius, one row per TIC.
+
+    gaia_checked records whether the Gaia lookup succeeded for a star, so a failed lookup can be
+    retried later with add_gaia_parameters.
+    """
     from astroquery.mast import Catalogs
     frames = []
     for start in range(0, len(tics), 500):
@@ -260,15 +264,46 @@ def stellar_parameters(tics: list[int], log=print) -> pd.DataFrame:
     stars["tic_id"] = stars.tic_id.astype("int64")
     for c in ("ra", "dec", "Tmag", "Teff", "logg", "mass", "rad", "contratio", "GAIAmag"):
         stars[c] = pd.to_numeric(stars[c], errors="coerce")
+    stars["GAIA"] = stars.GAIA.astype(str)
     stars = stars.drop_duplicates("tic_id").set_index("tic_id")
-    try:
-        gaia = gaia_parameters(stars)
-        stars = stars.join(gaia)
-    except Exception as exc:
-        log(f"  Gaia DR3 lookup failed, so the RV-error filter and the Gaia radius fallback are off ({exc})")
-        stars["gaia_rv_error"] = np.nan
-        stars["gaia_rad"] = np.nan
+    stars["gaia_checked"] = False
+    stars["gaia_rv_error"] = np.nan
+    stars["gaia_rad"] = np.nan
+    stars["gaia_dr3_source"] = ""
+    return add_gaia_parameters(stars, log=log)
+
+
+def add_gaia_parameters(stars: pd.DataFrame, log=print, workers: int = 8) -> pd.DataFrame:
+    """Fill in the Gaia DR3 columns for rows with gaia_checked False; updates and returns `stars`."""
+    from concurrent.futures import ThreadPoolExecutor
+    todo = stars[~stars.gaia_checked.astype(bool) & stars.ra.notna() & stars.dec.notna()]
+    if not len(todo):
+        return stars
+    # The VizieR mirror takes about a second per position and cuts requests off at 60 s,
+    # so positions go in small batches, several at a time.
+    chunks = [todo.iloc[i:i + 20] for i in range(0, len(todo), 20)]
+    log(f"  Gaia DR3 lookup for {len(todo):,} stars in {len(chunks)} batches")
+    failed = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for chunk, result in zip(chunks, pool.map(_gaia_chunk_or_none, chunks)):
+            if result is None:
+                failed += len(chunk)
+                continue
+            for column in ("gaia_rv_error", "gaia_rad", "gaia_dr3_source"):
+                if column in result:
+                    stars.loc[result.index, column] = result[column]
+            stars.loc[chunk.index, "gaia_checked"] = True
+    if failed:
+        log(f"  Gaia DR3 lookup failed for {failed:,} stars; rerun to retry them. Until then the RV-error "
+            "cut and the Gaia radius fallback do not apply to them.")
     return stars
+
+
+def _gaia_chunk_or_none(chunk: pd.DataFrame):
+    try:
+        return gaia_parameters(chunk)
+    except Exception:
+        return None
 
 
 def gaia_parameters(stars: pd.DataFrame, radius_arcsec: float = 3.0) -> pd.DataFrame:
@@ -282,42 +317,32 @@ def gaia_parameters(stars: pd.DataFrame, radius_arcsec: float = 3.0) -> pd.DataF
     from astropy.coordinates import SkyCoord
     from planetfinder.crossmatch import VIZIER_SERVERS, _vizier, _with_mirrors
 
-    positions = stars.dropna(subset=["ra", "dec"])
-    out = []
-    for start in range(0, len(positions), 200):
-        chunk = positions.iloc[start:start + 200]
-        coords = SkyCoord(chunk.ra.to_numpy(), chunk.dec.to_numpy(), unit="deg")
-        tables = {}
-        for catalog, columns in (("I/355/gaiadr3", ["Source", "e_RV", "Gmag", "+_r"]),
-                                 ("I/355/paramp", ["Source", "Rad", "Rad-Flame", "+_r"])):
-            result = _with_mirrors("vizier", VIZIER_SERVERS, lambda server: _vizier(
-                server, row_limit=-1, columns=columns).query_region(coords, radius=radius_arcsec * u.arcsec,
-                                                                    catalog=catalog))
-            tables[catalog] = result[catalog].to_pandas() if catalog in result.keys() else pd.DataFrame()
-        main = tables["I/355/gaiadr3"]
-        params = tables["I/355/paramp"]
-        if not len(main):
-            continue
-        main["tic_id"] = chunk.index.to_numpy()[main["_q"].to_numpy() - 1]
-        main["tic_gaia"] = main.tic_id.map(chunk.GAIA.astype(str))
-        main["tic_g"] = main.tic_id.map(chunk.GAIAmag)
-        main["exact"] = main.Source.astype(str) == main.tic_gaia
-        main["close_mag"] = (main.Gmag - main.tic_g).abs() <= 1.0
-        main = main[main.exact | main.close_mag].sort_values(["exact", "_r"], ascending=[False, True])
-        main = main.drop_duplicates("tic_id")
-        if len(params):
-            params = params.drop_duplicates("Source").set_index("Source")
-            flame = pd.to_numeric(main.Source.map(params["Rad-Flame"]), errors="coerce")
-            gsp = pd.to_numeric(main.Source.map(params["Rad"]), errors="coerce")
-            main["gaia_rad"] = flame.fillna(gsp)
-        else:
-            main["gaia_rad"] = np.nan
-        out.append(pd.DataFrame({"tic_id": main.tic_id, "gaia_dr3_source": main.Source.astype(str),
-                                 "gaia_rv_error": pd.to_numeric(main.e_RV, errors="coerce"),
-                                 "gaia_rad": main.gaia_rad}))
-    if not out:
+    chunk = stars.dropna(subset=["ra", "dec"])
+    coords = SkyCoord(chunk.ra.to_numpy(), chunk.dec.to_numpy(), unit="deg")
+    tables = {}
+    for catalog, columns in (("I/355/gaiadr3", ["Source", "e_RV", "Gmag", "+_r"]),
+                             ("I/355/paramp", ["Source", "Rad", "Rad-Flame", "+_r"])):
+        result = _with_mirrors("vizier", VIZIER_SERVERS, lambda server: _vizier(
+            server, row_limit=-1, columns=columns, timeout=120).query_region(
+                coords, radius=radius_arcsec * u.arcsec, catalog=catalog), attempts=3)
+        tables[catalog] = result[catalog].to_pandas() if catalog in result.keys() else pd.DataFrame()
+    main, params = tables["I/355/gaiadr3"], tables["I/355/paramp"]
+    if not len(main):
         return pd.DataFrame(columns=["gaia_dr3_source", "gaia_rv_error", "gaia_rad"])
-    return pd.concat(out, ignore_index=True).set_index("tic_id")
+    main["tic_id"] = chunk.index.to_numpy()[main["_q"].to_numpy() - 1]
+    main["exact"] = main.Source.astype(str) == main.tic_id.map(chunk.GAIA.astype(str))
+    main["close_mag"] = (main.Gmag - main.tic_id.map(chunk.GAIAmag)).abs() <= 1.0
+    main = main[main.exact | main.close_mag].sort_values(["exact", "_r"], ascending=[False, True])
+    main = main.drop_duplicates("tic_id")
+    if len(params):
+        params = params.drop_duplicates("Source").set_index("Source")
+        flame = pd.to_numeric(main.Source.map(params["Rad-Flame"]), errors="coerce")
+        main["gaia_rad"] = flame.fillna(pd.to_numeric(main.Source.map(params["Rad"]), errors="coerce"))
+    else:
+        main["gaia_rad"] = np.nan
+    return pd.DataFrame({"gaia_dr3_source": main.Source.astype(str).to_numpy(),
+                         "gaia_rv_error": pd.to_numeric(main.e_RV, errors="coerce").to_numpy(),
+                         "gaia_rad": main.gaia_rad.to_numpy()}, index=pd.Index(main.tic_id, name="tic_id"))
 
 
 # ---------------------------------------------------------------------------------------------

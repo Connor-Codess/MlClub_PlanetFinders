@@ -29,6 +29,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -137,24 +138,43 @@ def main() -> int:
         candidates = candidates[candidates.index.isin(args.tics)]
     if args.max_stars:
         candidates = candidates.head(args.max_stars)
+    from planetfinder.vetting import add_gaia_parameters, stellar_parameters
+    stellar_file = out / "stellar.csv"
+    stellar = pd.read_csv(stellar_file, index_col="tic_id", dtype={"GAIA": str, "gaia_dr3_source": str}) \
+        if stellar_file.exists() else pd.DataFrame()
+    if len(stellar) and "gaia_checked" not in stellar:      # cache from before gaia_checked existed
+        stellar["gaia_checked"] = stellar.get("gaia_rv_error", pd.Series(np.nan, index=stellar.index)).notna()
+    missing = [int(t) for t in candidates.index if int(t) not in stellar.index]
+    if missing:
+        log(f"Looking up stellar parameters (TIC, Gaia DR3) for {len(missing):,} stars")
+        stellar = pd.concat([stellar, stellar_parameters(missing, log=log)])
+        stellar = stellar[~stellar.index.duplicated(keep="last")]
+        stellar.to_csv(stellar_file)
+    unchecked = stellar.index[~stellar.gaia_checked.astype(bool)].intersection(candidates.index)
+    revet = set()
+    if len(unchecked):
+        log(f"Retrying the Gaia DR3 lookup for {len(unchecked):,} stars")
+        stellar = add_gaia_parameters(stellar, log=log)
+        stellar.to_csv(stellar_file)
+        # Stars vetted without Gaia data whose result can depend on it: single transits (RV cut)
+        # and stars with no TIC radius (Gaia radius fallback).
+        for tic in [t for t in unchecked if bool(stellar.at[t, "gaia_checked"])]:
+            path = out / "stars" / f"{tic}.json"
+            if path.exists():
+                result = json.loads(path.read_text())
+                if result.get("track") == "single" or result.get("rp_rj") is None:
+                    revet.add(int(tic))
+        if revet:
+            log(f"Re-vetting {len(revet):,} stars now that their Gaia data is available")
+
     done = {int(p.stem) for p in (out / "stars").glob("*.json")}
-    todo = [int(t) for t in candidates.index if args.redo or int(t) not in done]
+    todo = [int(t) for t in candidates.index if args.redo or int(t) not in done or int(t) in revet]
     log(f"{len(candidates):,} candidates; {len(candidates) - len(todo):,} already vetted; {len(todo):,} to go")
 
     if todo:
         scores = pd.concat([pd.read_parquet(p, columns=["tic_id", "sector"])
                             for p in sorted((search / "scores").glob("*.parquet"))], ignore_index=True)
         observed = scores[scores.tic_id.isin(todo)].groupby("tic_id").sector.apply(lambda s: sorted(set(s)))
-
-        from planetfinder.vetting import stellar_parameters
-        stellar_file = out / "stellar.csv"
-        stellar = pd.read_csv(stellar_file, index_col="tic_id") if stellar_file.exists() else pd.DataFrame()
-        missing = [t for t in todo if t not in stellar.index]
-        if missing:
-            log(f"Looking up stellar parameters (TIC, Gaia DR3) for {len(missing):,} stars")
-            stellar = pd.concat([stellar, stellar_parameters(missing, log=log)])
-            stellar = stellar[~stellar.index.duplicated(keep="last")]
-            stellar.to_csv(stellar_file)
 
         jobs = []
         for tic in todo:
