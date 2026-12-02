@@ -334,12 +334,70 @@ files, so the final ranking uses exactly the training-time input.
    curves are plotted.
 
 As a sanity check it reports what fraction of known planet hosts were flagged. Candidates still need
-vetting before they mean anything: the paper followed the model with a period search (BLS), a
-radius estimate from the transit depth, a centroid-offset check, and human review.
+vetting before they mean anything; see the next section.
 
 Outputs in the search folder: `scores/` (one score per light curve), `top/` (preprocessed arrays of
 the highest scorers), `exact_scores.csv`, `candidates.csv`, `known_elsewhere.csv`,
 `crossmatch_summary.txt`, `candidate_plots/`.
+
+---
+
+## Vetting the candidates
+
+`vet.py` follows the paper's vetting (Salinas et al. 2025, Section 6) on every star in
+`candidates.csv`. It needs only a CPU and internet access (MAST, VizieR):
+
+```bash
+python vet.py --search-dir search/run1
+```
+
+**Multi-transit signals** (two or more transits in a flagged sector):
+1. BLS on each flagged sector gives the period, epoch, duration and depth.
+2. Planet radius r_p = r_* sqrt(d (c + 1)), with the TIC stellar radius (Gaia DR3 if the TIC has
+   none) and contamination ratio c. Above 1.8 Jupiter radii is rejected, as in the paper.
+3. DAVE (Kostov et al. 2019), which the paper used to check for secondary eclipses, centroid shifts
+   and odd/even depth differences. A failure in any sector rejects the star.
+4. The survivors get a review page (`vetting/review/<tic>.png`) for the final human check: the
+   light curve, the folded transit with the fitted model, odd vs even transits, the secondary
+   eclipse window, the BLS periodogram, the difference image with the target position, and the
+   numbers.
+
+**Single-transit signals:** the deepest single dip, the same radius cut, a centroid check that the
+dip is on the target, the paper's cut on Gaia DR3 radial-velocity error (above 2 km/s), and a search
+of the star's other sectors for more dips of the same depth.
+
+**DAVE on 200 s data.** DAVE is Python 2 code whose TESS pipeline only reads SPOC 2-minute and
+eleanor light curves, so `planetfinder/dave/` carries the parts that make its decision, ported to
+Python 3: Coughlin's model-shift test (the original C++, compiled with g++ on first use) with
+DAVE's RoboVet rules, the per-transit difference-image centroids with DAVE's Gaussian PRF fit, and
+the SWEET variability test. Departures from DAVE, each documented in the code:
+- Centroid offsets are measured from the target's catalog position (from the pixel file's WCS),
+  not from a single-Gaussian fit to the out-of-transit stamp. In crowded TESS stamps that fit lands
+  on a brighter neighbour, and DAVE's version failed 7 of 20 known planets on centroids alone. A
+  significant offset also has to exceed half a pixel (about 10 arcsec) to fail.
+- Transits cut by a data gap or the sector edge are left out of the tests; their biased depths
+  were failing known planets on odd/even.
+- SWEET is reported on the review page but does not reject, since the paper lists DAVE's checks as
+  secondary, centroid and odd/even. DAVE's LPP metric (Octave) is not included.
+
+**Choices the paper left to the eye.** The paper sorted single from multi-transit signals by
+visual inspection. Here a sector is multi-transit when BLS finds two or more transits at
+signal-to-noise 7, and the transits other than the deepest add up to signal-to-noise 5 on their
+own; a star with no dip at signal-to-noise 7 in any flagged sector is rejected as noise, and a
+single dip with no data on one side (a gap or the sector edge) is rejected as a likely ramp.
+
+**Checked on known objects** (one sector each, from the training labels):
+
+| Known objects | Passed |
+|---|---|
+| Confirmed planets, two or more transits (20) | 17 |
+| Planets with one transit in the sector (15) | 11 (2 removed by the paper's Gaia RV-error cut) |
+| TOI false positives (15) | 5 |
+| TESS-EBs eclipsing binaries (20) | 2 |
+
+Outputs in `vetting/`: `vetting.csv` (one row per star, with the step that removed it),
+`vetting_sectors.csv` (DAVE results per sector), `vetting_summary.txt` (how many stars each step
+removed), `review/`. Finished stars are skipped on a rerun.
 
 ---
 
@@ -371,7 +429,8 @@ tess_200s_transformer/
 |-- predict.py              score light curves already preprocessed like the training set
 |-- search.py               score all 4.16M raw light curves, streaming file by file
 |-- candidates.py           remove known objects, re-score from MAST, rank, plot
-|-- colab_search.ipynb      run the search on Google Colab
+|-- vet.py                  vet the candidates as in the paper: BLS, radius cut, DAVE, review pages
+|-- colab_search.ipynb      run the search, candidates and vetting on Google Colab
 |-- planetfinder/
 |   |-- config.py           every setting, with the paper's values where given
 |   |-- data.py             loading the dataset, balanced batch sampler
@@ -380,6 +439,10 @@ tess_200s_transformer/
 |   |-- metrics.py          AUC-ROC, PR-AUC, F1, threshold choice, per-label summary
 |   |-- preprocess.py       the training-set preprocessing, shared with the search
 |   |-- mast.py             read original light-curve files from the public MAST bucket
+|   |-- crossmatch.py       check candidates against CTOIs, KOIs, EB and variable-star catalogs
+|   |-- vetting.py          BLS, radius, single-transit checks, stellar parameters
+|   |-- review.py           review pages for human vetting
+|   |-- dave/               DAVE's model-shift, centroid and SWEET tests, ported to Python 3
 |   `-- inference.py        device and precision selection, scoring, checkpoint I/O
 |-- data_pipeline/          the scripts that built the dataset (see its README)
 `-- tests/                  unit tests: python -m pytest tests
@@ -429,3 +492,9 @@ were run in TIKE, MAST's JupyterHub, which is close to the TESS data.
 - ExoFOP TESS Objects of Interest: <https://exofop.ipac.caltech.edu/tess/>
 - NASA Exoplanet Archive, Planetary Systems Composite Parameters: <https://exoplanetarchive.ipac.caltech.edu/>
 - Vaswani, A., et al. (2017). Attention Is All You Need. NeurIPS.
+- Kostov, V. B., Mullally, S. E., Quintana, E. V., et al. (2019). Discovery and Vetting of
+  Exoplanets. I. AJ 157, 124. [DAVE](https://github.com/exoplanetvetting/DAVE)
+- Coughlin, J. L., et al. (2016). Planetary Candidates Observed by Kepler. VII. ApJS 224, 12
+  (the model-shift test).
+- Kovacs, G., Zucker, S., Mazeh, T. (2002). A box-fitting algorithm in the search for periodic
+  transits. A&A 391, 369.

@@ -84,18 +84,24 @@ def tic_positions(tics: list[int], batch: int = 500) -> pd.DataFrame:
 _working_server: dict = {}
 
 
-def _with_mirrors(service: str, servers: tuple, query):
-    """Run query(server) on the first server that answers, remembering it for later calls."""
+def _with_mirrors(service: str, servers: tuple, query, attempts: int = 2):
+    """Run query(server) on the first server that answers, remembering it for later calls.
+
+    Each server is tried `attempts` times, since the mirrors occasionally time out.
+    """
     order = sorted(servers, key=lambda name: name != _working_server.get(service))
     errors = []
     for server in order:
-        try:
-            result = query(server)
-            _working_server[service] = server
-            return result
-        except Exception as exc:
-            errors.append(f"{server}: {type(exc).__name__}: {str(exc)[:120]}")
-    raise RuntimeError("; ".join(errors))
+        for _ in range(attempts):
+            try:
+                result = query(server)
+                _working_server[service] = server
+                return result
+            except Exception as exc:
+                errors.append(f"{server}: {type(exc).__name__}: {str(exc)[:120]}")
+                if "404" in str(exc):
+                    break
+    raise RuntimeError("; ".join(errors[-2:]))
 
 
 def _vizier(server: str, **kwargs):
