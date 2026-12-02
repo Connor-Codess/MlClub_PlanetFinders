@@ -89,6 +89,8 @@ def step_of(row) -> str:
         return "no dip at SNR >= 7 in the flagged sectors"
     if "RADIUS" in reason:
         return f"radius above 1.8 RJ ({row.track}-transit)"
+    if "NO_PRIMARY" in reason:
+        return "multi: no transit left after removing gap-cut transits"
     if row.track == "single":
         if "EDGE" in reason:
             return "single: dip at a data gap or sector edge"
@@ -148,6 +150,8 @@ def main() -> int:
     parser.add_argument("--max-stars", type=int, default=None, help="vet at most this many (in candidates.csv order)")
     parser.add_argument("--no-pixels", action="store_true", help="skip the pixel-level centroid test")
     parser.add_argument("--redo", action="store_true", help="re-vet stars that already have results")
+    parser.add_argument("--redo-passed", action="store_true",
+                        help="re-vet only the stars that passed, e.g. after a fix that mainly removes false passes")
     args = parser.parse_args()
 
     search = Path(args.search_dir)
@@ -176,7 +180,10 @@ def main() -> int:
         stellar.to_csv(stellar_file)
 
     done = {int(p.stem) for p in (out / "stars").glob("*.json")}
-    todo = [int(t) for t in candidates.index if args.redo or int(t) not in done]
+    passed_before = set()
+    if args.redo_passed:
+        passed_before = {t for t in done if json.loads((out / "stars" / f"{t}.json").read_text()).get("status") == "pass"}
+    todo = [int(t) for t in candidates.index if args.redo or int(t) not in done or int(t) in passed_before]
     log(f"{len(candidates):,} candidates; {len(candidates) - len(todo):,} already vetted; {len(todo):,} to go")
     if todo:
         scores = pd.concat([pd.read_parquet(p, columns=["tic_id", "sector"])

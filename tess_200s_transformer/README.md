@@ -387,7 +387,9 @@ the SWEET variability test. Departures from DAVE, each documented in the code:
 visual inspection. Here a sector is multi-transit when BLS finds two or more transits at
 signal-to-noise 7, and the transits other than the deepest add up to signal-to-noise 5 on their
 own; a star with no dip at signal-to-noise 7 in any flagged sector is rejected as noise, and a
-single dip with no data on one side (a gap or the sector edge) is rejected as a likely ramp.
+single dip with no data right before or after it (a gap or the sector edge) is rejected as a likely
+ramp. For the same reason a multi-transit signal needs at least two transits fully covered by data:
+PDC light curves often dip for a day after a data gap, and BLS happily lines those up.
 
 **Checked on known objects** (one sector each, from the training labels):
 
@@ -395,7 +397,7 @@ single dip with no data on one side (a gap or the sector edge) is rejected as a 
 |---|---|
 | Confirmed planets, two or more transits (20) | 17 |
 | Planets with one transit in the sector (15) | 11 (2 removed by the paper's Gaia RV-error cut) |
-| TOI false positives (15) | 5 |
+| TOI false positives (15) | 4 |
 | TESS-EBs eclipsing binaries (20) | 2 |
 
 Outputs in `vetting/`: `vetting.csv` (one row per star, with the step that removed it),

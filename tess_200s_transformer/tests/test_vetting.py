@@ -83,7 +83,7 @@ def test_partial_transits_and_edges():
     mask = partial_transit_mask(time[cut], PERIOD, EPOCH, DURATION)
     assert mask.any() and not mask[np.abs(time[cut] - (EPOCH + PERIOD)) < DURATION].any()
     coverage = event_coverage(time[cut], EPOCH, DURATION)
-    assert coverage["coverage_before"] < 0.5 and coverage["coverage_after"] > 0.9
+    assert coverage["coverage_before"] < 0.75 and coverage["coverage_after"] > 0.9
 
 
 def test_planet_radius_formula():

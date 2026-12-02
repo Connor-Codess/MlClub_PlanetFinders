@@ -25,7 +25,8 @@ Single-transit signals (one transit in every flagged sector):
     sector edge is usually a ramp in the photometry (the paper removed these by eye).
 
 The paper picked single transits by eye. Here a sector counts as multi-transit when BLS finds two or
-more transits at signal-to-noise MIN_SNR, and the transits other than the deepest still add up to
+more transits at signal-to-noise MIN_SNR, at least two of them fully covered by data (dips that
+start right after a gap are usually photometry ramps), and the transits other than the deepest add up to
 MIN_REST_SNR on their own; otherwise BLS has paired one real dip with noise, and the sector goes
 to the single-transit track. A star with no dip at MIN_SNR in any flagged sector is rejected as
 noise.
@@ -154,6 +155,16 @@ def transits_observed(time: np.ndarray, period: float, epoch: float, duration: f
     return int((counts >= 0.5 * duration / cadence_days).sum())
 
 
+def full_transits(time: np.ndarray, period: float, epoch: float, duration: float,
+                  min_coverage: float = 0.9) -> int:
+    """Transits with data over at least min_coverage of one duration either side of the centre."""
+    cadence = float(np.median(np.diff(time))) if len(time) > 1 else 200 / 86400
+    n = np.round((time - epoch) / period)
+    window = np.abs(time - (epoch + n * period)) < duration
+    counts = pd.Series(n[window]).value_counts()
+    return int((counts >= min_coverage * 2 * duration / cadence).sum())
+
+
 def snr_without_deepest(time: np.ndarray, flux: np.ndarray, period: float, epoch: float,
                         duration: float) -> float:
     """Depth signal-to-noise of all transits except the deepest one."""
@@ -202,20 +213,33 @@ def bls_search(time: np.ndarray, flux: np.ndarray, err: np.ndarray) -> dict:
     return {"period": period, "epoch": epoch, "duration": duration, "depth": depth,
             "snr": depth / depth_err if depth_err > 0 else 0.0,
             "n_transits": transits_observed(time, period, epoch, duration),
+            "n_full_transits": full_transits(time, period, epoch, duration),
             "rest_snr": snr_without_deepest(time, flux, period, epoch, duration),
             "periodogram": (np.asarray(power.period), np.asarray(power.power))}
 
 
+MIN_EVENT_COVERAGE = 0.75
+
+
 def event_coverage(time: np.ndarray, epoch: float, duration: float, cadence_days=None) -> dict:
-    """Fraction of expected cadences present during a dip and in one duration before and after it."""
+    """Fraction of expected cadences present during a dip and right before and after it.
+
+    The shoulders are the half duration (at least one hour) just outside the dip. A dip that starts
+    at a data gap has no baseline before ingress, which is how photometry ramps after gaps look.
+    """
     if cadence_days is None:
         cadence_days = float(np.median(np.diff(time))) if len(time) > 1 else 200 / 86400
-    expected = duration / cadence_days
+    shoulder = max(duration / 2, 1 / 24)
     during = np.abs(time - epoch) < duration / 2
-    before = (time > epoch - 1.5 * duration) & (time <= epoch - 0.5 * duration)
-    after = (time >= epoch + 0.5 * duration) & (time < epoch + 1.5 * duration)
-    return {"coverage_during": float(during.sum() / expected), "coverage_before": float(before.sum() / expected),
-            "coverage_after": float(after.sum() / expected)}
+    before = (time > epoch - duration / 2 - shoulder) & (time <= epoch - duration / 2)
+    after = (time >= epoch + duration / 2) & (time < epoch + duration / 2 + shoulder)
+    return {"coverage_during": float(during.sum() * cadence_days / duration),
+            "coverage_before": float(before.sum() * cadence_days / shoulder),
+            "coverage_after": float(after.sum() * cadence_days / shoulder)}
+
+
+def fully_covered(coverage: dict) -> bool:
+    return min(coverage["coverage_during"], coverage["coverage_before"], coverage["coverage_after"]) >= MIN_EVENT_COVERAGE
 
 
 def single_event(time: np.ndarray, flux: np.ndarray, err: np.ndarray, durations=SINGLE_DURATIONS) -> dict:
@@ -461,6 +485,9 @@ def vet_multi_sector(tic: int, lc: dict, search: dict, with_pixels: bool) -> dic
     reasons = []
     if out.get("robovet_disposition") == "false positive":
         reasons.append(out["robovet_reasons"])
+    elif not out.get("mod_sig_pri", 0) > 0:
+        # RoboVet's rules only fire on a detected primary; no primary at all means no transit.
+        reasons.append("NO_PRIMARY_IN_MODSHIFT")
     # SWEET is reported for the review but does not reject: the paper describes DAVE's checks as
     # secondary eclipse, centroid shift and odd/even depth.
     if out.get("centroid_fail"):
@@ -486,7 +513,7 @@ def vet_star(tic: int, flagged_sectors: list[int], observed_sectors: list[int], 
                 continue
             flux = detrend(lc["time"], lc["flux"], DETREND_WINDOW_DAYS)
             bls = bls_search(lc["time"], flux, lc["err"])
-            multi = (bls["n_transits"] >= 2 and bls["snr"] >= MIN_SNR and bls["depth"] > 0
+            multi = (bls["n_full_transits"] >= 2 and bls["snr"] >= MIN_SNR and bls["depth"] > 0
                      and bls["rest_snr"] >= MIN_REST_SNR)
             single = None if multi else single_event(
                 lc["time"], detrend(lc["time"], lc["flux"], SINGLE_DETREND_WINDOW_DAYS), lc["err"])
@@ -519,7 +546,7 @@ def _vet_multi(tic, searches, multi_sectors, star, with_pixels, result, plot):
     rp = planet_radius_rj(bls["depth"], star)
     result.update(track="multi", best_sector=best_sector, period=bls["period"], epoch=bls["epoch"],
                   duration_hours=bls["duration"] * 24, depth_ppm=bls["depth"] * 1e6, bls_snr=bls["snr"],
-                  bls_snr_without_deepest=bls["rest_snr"],
+                  bls_snr_without_deepest=bls["rest_snr"], n_full_transits=bls["n_full_transits"],
                   n_transits=bls["n_transits"], rp_rj=rp, multi_sectors=",".join(map(str, multi_sectors)))
     plot.update(best_sector=best_sector, searches=searches)
     if np.isfinite(rp) and rp > MAX_RADIUS_RJ:
@@ -565,8 +592,7 @@ def _vet_single(tic, searches, single_sectors, observed_sectors, star, result, p
 
 
     reasons = []
-    if (coverage["coverage_during"] < 0.75 or coverage["coverage_before"] < 0.5
-            or coverage["coverage_after"] < 0.5):
+    if not fully_covered(coverage):
         reasons.append("EVENT_AT_DATA_GAP_OR_EDGE")
     if np.isfinite(rp) and rp > MAX_RADIUS_RJ:
         reasons.append(f"RADIUS_{rp:.2f}_RJ_ABOVE_{MAX_RADIUS_RJ}")
@@ -599,7 +625,7 @@ def _vet_single(tic, searches, single_sectors, observed_sectors, star, result, p
             if not (found["snr"] >= MIN_SNR and 0.5 <= found["depth"] / ev["depth"] <= 2):
                 continue
             cov = event_coverage(other["time"], found["epoch"], found["duration"])
-            if cov["coverage_during"] >= 0.75 and cov["coverage_before"] >= 0.5 and cov["coverage_after"] >= 0.5:
+            if fully_covered(cov):
                 repeats.append(f"s{sector}@{found['epoch']:.3f}")
         result["sectors_checked"] = ",".join(map(str, all_sectors))
         result["repeat_events"] = ",".join(repeats)
