@@ -85,6 +85,10 @@ def step_of(row) -> str:
         return "error (see the reason column)"
     if row.status == "pass":
         return f"passed ({row.track}-transit)"
+    if reason.startswith("PHOTOMETRY_TOO_NOISY"):
+        return "photometry too noisy (star too faint)"
+    if "DEPTH_ABOVE" in reason:
+        return "depth above 50%"
     if reason.startswith("NO_DIP"):
         return "no dip at SNR >= 7 in the flagged sectors"
     if "RADIUS" in reason:

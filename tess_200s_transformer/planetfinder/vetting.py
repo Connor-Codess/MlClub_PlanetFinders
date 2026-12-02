@@ -52,6 +52,8 @@ MAX_RADIUS_RJ = 1.8
 MAX_RV_ERROR_KMS = 2.0
 MIN_SNR = 7.0
 MIN_REST_SNR = 5.0
+MAX_DEPTH = 0.5            # deeper than 50% cannot be a planet in front of a normal star
+MAX_POINT_SCATTER = 0.25   # per-cadence scatter above 25% of the flux: noise, not a usable light curve
 MIN_PERIOD = 0.5
 BLS_DURATIONS = np.array([0.03, 0.05, 0.08, 0.12, 0.17, 0.25, 0.35])
 SINGLE_DURATIONS = np.array([0.05, 0.08, 0.12, 0.17, 0.25, 0.35, 0.5])
@@ -523,6 +525,13 @@ def vet_star(tic: int, flagged_sectors: list[int], observed_sectors: list[int], 
             result["missing_sectors"] = ", ".join(missing)
         if not searches:
             raise RuntimeError(f"no light curve could be read ({', '.join(missing)})")
+        scatter = min(1.4826 * np.median(np.abs(v["lc"]["flux"] - np.median(v["lc"]["flux"])))
+                      for v in searches.values())
+        result["point_scatter"] = float(scatter)
+        if scatter > MAX_POINT_SCATTER:
+            # Stars far below the TESS limit have almost no flux, and their "dips" are noise.
+            result.update(track="none", status="fail", reason=f"PHOTOMETRY_TOO_NOISY_{scatter:.2f}")
+            return result, plot
         multi_sectors = [s for s, v in searches.items() if v["multi"]]
         single_sectors = [s for s, v in searches.items() if not v["multi"] and v["single"]["snr"] >= MIN_SNR
                           and v["single"]["depth"] > 0]
@@ -549,6 +558,9 @@ def _vet_multi(tic, searches, multi_sectors, star, with_pixels, result, plot):
                   bls_snr_without_deepest=bls["rest_snr"], n_full_transits=bls["n_full_transits"],
                   n_transits=bls["n_transits"], rp_rj=rp, multi_sectors=",".join(map(str, multi_sectors)))
     plot.update(best_sector=best_sector, searches=searches)
+    if bls["depth"] >= MAX_DEPTH:
+        result.update(status="fail", reason=f"DEPTH_ABOVE_{MAX_DEPTH:.0%}")
+        return result, plot
     if np.isfinite(rp) and rp > MAX_RADIUS_RJ:
         result.update(status="fail", reason=f"RADIUS_{rp:.2f}_RJ_ABOVE_{MAX_RADIUS_RJ}")
         return result, plot
@@ -592,6 +604,8 @@ def _vet_single(tic, searches, single_sectors, observed_sectors, star, result, p
 
 
     reasons = []
+    if ev["depth"] >= MAX_DEPTH:
+        reasons.append(f"DEPTH_ABOVE_{MAX_DEPTH:.0%}")
     if not fully_covered(coverage):
         reasons.append("EVENT_AT_DATA_GAP_OR_EDGE")
     if np.isfinite(rp) and rp > MAX_RADIUS_RJ:

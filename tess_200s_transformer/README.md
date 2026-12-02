@@ -389,7 +389,9 @@ signal-to-noise 7, and the transits other than the deepest add up to signal-to-n
 own; a star with no dip at signal-to-noise 7 in any flagged sector is rejected as noise, and a
 single dip with no data right before or after it (a gap or the sector edge) is rejected as a likely
 ramp. For the same reason a multi-transit signal needs at least two transits fully covered by data:
-PDC light curves often dip for a day after a data gap, and BLS happily lines those up.
+PDC light curves often dip for a day after a data gap, and BLS happily lines those up. Light
+curves whose per-cadence scatter exceeds 25% of the flux (stars far below the TESS limit) and
+dips deeper than 50% are rejected outright.
 
 **Checked on known objects** (one sector each, from the training labels):
 
