@@ -202,7 +202,7 @@ def main() -> int:
                             exclude_all_variables=args.exclude_all_variables, log=log)
         summary = [f"Catalogs checked ({len(candidates):,} stars):"]
         names = {**{k: v[2] for k, v in VIZIER_ID_CATALOGS.items()}, **{k: v[1] for k, v in POSITION_CATALOGS.items()},
-                 "ctoi": "ExoFOP community TOIs (CTOIs)", "kepler_koi": "Kepler Objects of Interest",
+                 "ctoi": "ExoFOP CTOIs (incl. Planet Hunters TESS)", "kepler_koi": "Kepler Objects of Interest",
                  "simbad": "SIMBAD (binary or planet types)"}
         for key, n in result.checked.items():
             summary.append(f"  {names.get(key, key):48s} {n:6,} matches")

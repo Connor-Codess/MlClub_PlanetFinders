@@ -3,10 +3,12 @@ eclipsing binaries and variable stars, so only signals nobody has reported are k
 
 Each catalog is checked independently. If one cannot be reached, it is reported as not checked
 and the rest still run, so the summary always says exactly which catalogs a candidate list was
-cleared against.
+cleared against. VizieR and SIMBAD are queried at CDS (Strasbourg) with the Harvard mirrors as
+fallback, so an outage at one site does not stop the check.
 
 Matching:
-    by TIC ID     ExoFOP community TOIs (CTOIs); catalogs on VizieR that list TIC IDs
+    by TIC ID     ExoFOP community TOIs (CTOIs, which include the Planet Hunters TESS candidates),
+                  TESS Ten Thousand EBs (Kostov+ 2025)
     by KIC ID     Kepler Objects of Interest (any disposition) and the Kepler EB catalog
     by position   Gaia DR3 eclipsing binaries, AAVSO VSX, ASAS-SN variables, SIMBAD. A match within
                   `same_star_arcsec` counts as the same star. A known eclipsing binary within
@@ -28,17 +30,21 @@ CTOI_URL = "https://exofop.ipac.caltech.edu/tess/download_ctoi.php?sort=ctoi&out
 KOI_URL = ("https://exoplanetarchive.ipac.caltech.edu/TAP/sync?query="
            "select+kepid,kepoi_name,koi_disposition+from+cumulative&format=csv")
 
-# VizieR catalogs downloaded whole and matched by an ID column.
+VIZIER_SERVERS = ("vizier.cds.unistra.fr", "vizier.cfa.harvard.edu")
+SIMBAD_SERVERS = ("simbad.cds.unistra.fr", "simbad.harvard.edu")
+
+# VizieR tables downloaded whole and matched by an ID column. Only the tables that list EBs are
+# used: J/ApJS/279/50 also has a table of ~900,000 unvetted targets, which must not be matched.
 VIZIER_ID_CATALOGS = {
-    "tess_10k_eb": ("J/ApJS/279/50", "TIC", "TESS Ten Thousand EBs (Kostov+ 2025)"),
-    "kepler_eb": ("J/AJ/151/68", "KIC", "Kepler EB catalog (Kirk+ 2016)"),
-    "planet_hunters_tess": ("J/MNRAS/501/4669", "TIC", "Planet Hunters TESS candidates (Eisner+ 2021)"),
+    "tess_10k_eb": (("J/ApJS/279/50/table3", "J/ApJS/279/50/table4"), "TIC",
+                    "TESS Ten Thousand EBs (Kostov+ 2025)"),
+    "kepler_eb": (("J/AJ/151/68/catalog",), "KIC", "Kepler EB catalog (Kirk+ 2016)"),
 }
-# VizieR catalogs matched by sky position through the CDS XMatch service.
+# VizieR tables matched by sky position: (table, variability-type column or None).
 POSITION_CATALOGS = {
-    "gaia_dr3_eb": ("vizier:I/358/veb", "Gaia DR3 eclipsing binaries"),
-    "vsx": ("vizier:B/vsx/vsx", "AAVSO VSX variable stars"),
-    "asassn_variable": ("vizier:II/366/catalog", "ASAS-SN variable stars"),
+    "gaia_dr3_eb": (("I/358/veb", None), "Gaia DR3 eclipsing binaries"),
+    "vsx": (("B/vsx/vsx", "Type"), "AAVSO VSX variable stars"),
+    "asassn_variable": (("II/366/catv2021", "Type"), "ASAS-SN variable stars"),
 }
 # Variable-star types (VSX / ASAS-SN / GCVS notation) that would explain a transit-like dip:
 # eclipsing, ellipsoidal, and VSX's "EP" (transiting exoplanet).
@@ -46,6 +52,10 @@ ECLIPSING_TYPES = {"E", "EA", "EB", "EW", "EP", "ELL", "ED", "ESD", "EC", "EB/KE
 # SIMBAD object types that would explain the signal: eclipsing or ellipsoidal binaries,
 # spectroscopic binaries, planets and planet candidates.
 SIMBAD_EXPLAINING_TYPES = {"EB*", "EB?", "El*", "El?", "SB*", "SB?", "Pl", "Pl?"}
+# Any variable-star type, used only with exclude_all_variables=True.
+SIMBAD_VARIABLE_TYPES = SIMBAD_EXPLAINING_TYPES | {
+    "V*", "V*?", "Pu*", "RR*", "Ce*", "dS*", "gD*", "SX*", "LP*", "Mi*", "sr*", "Ro*", "BY*", "RS*",
+    "Er*", "Fl*", "Ir*", "Or*", "TT*", "Ae*", "Em*", "WU*", "BS*", "EB", "**"}
 
 
 @dataclass
@@ -71,17 +81,93 @@ def tic_positions(tics: list[int], batch: int = 500) -> pd.DataFrame:
     return positions
 
 
-def _vizier_ids(catalog: str, id_column: str) -> set[int]:
+_working_server: dict = {}
+
+
+def _with_mirrors(service: str, servers: tuple, query):
+    """Run query(server) on the first server that answers, remembering it for later calls."""
+    order = sorted(servers, key=lambda name: name != _working_server.get(service))
+    errors = []
+    for server in order:
+        try:
+            result = query(server)
+            _working_server[service] = server
+            return result
+        except Exception as exc:
+            errors.append(f"{server}: {type(exc).__name__}: {str(exc)[:120]}")
+    raise RuntimeError("; ".join(errors))
+
+
+def _vizier(server: str, **kwargs):
     from astroquery.vizier import Vizier
-    tables = Vizier(row_limit=-1, columns=["**"]).get_catalogs(catalog)
-    # Use the largest table that has the ID column: the main catalog, not small auxiliary tables.
-    candidates = [(len(t), t, name) for t in tables for name in t.colnames
-                  if name.upper() == id_column.upper() or name.upper().startswith(id_column.upper())]
-    if not candidates:
-        raise RuntimeError(f"no {id_column} column found in {catalog}")
-    _, table, name = max(candidates, key=lambda c: c[0])
-    values = pd.to_numeric(pd.Series(np.asarray(table[name]).astype(str)), errors="coerce")
-    return set(values.dropna().astype("int64").tolist())
+    vizier = Vizier(**kwargs)
+    vizier.VIZIER_SERVER = server
+    return vizier
+
+
+def _vizier_ids(tables: tuple, id_column: str) -> set[int]:
+    ids = set()
+    for table_name in tables:
+        tables_found = _with_mirrors("vizier", VIZIER_SERVERS, lambda server: _vizier(
+            server, row_limit=-1, columns=[id_column]).get_catalogs(table_name))
+        if table_name not in tables_found.keys():
+            raise RuntimeError(f"{table_name} not found")
+        values = pd.to_numeric(pd.Series(np.asarray(tables_found[table_name][id_column]).astype(str)),
+                               errors="coerce")
+        ids |= set(values.dropna().astype("int64").tolist())
+    return ids
+
+
+def _cone_matches(positions: pd.DataFrame, table_name: str, type_column, radius_arcsec: float,
+                  batch: int = 500) -> pd.DataFrame:
+    """Every catalog source within radius_arcsec of each star: tic_id, sep_arcsec and the type."""
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+    stars = positions.dropna(subset=["ra", "dec"]).reset_index(drop=True)
+    columns = ["_RAJ2000", "_DEJ2000"] + ([type_column] if type_column else [])
+    rows = []
+    for start in range(0, len(stars), batch):
+        chunk = stars.iloc[start:start + batch].reset_index(drop=True)
+        coords = SkyCoord(chunk.ra.to_numpy(), chunk.dec.to_numpy(), unit="deg")
+        result = _with_mirrors("vizier", VIZIER_SERVERS, lambda server: _vizier(
+            server, row_limit=-1, columns=columns).query_region(coords, radius=radius_arcsec * u.arcsec,
+                                                                catalog=table_name))
+        if table_name not in result.keys():
+            continue
+        found = result[table_name]
+        index = np.asarray(found["_q"], dtype=int) - 1          # _q is the 1-based input row
+        source = SkyCoord(np.asarray(found["_RAJ2000"], dtype=float),
+                          np.asarray(found["_DEJ2000"], dtype=float), unit="deg")
+        frame = pd.DataFrame({"tic_id": chunk.tic_id.to_numpy()[index],
+                              "sep_arcsec": coords[index].separation(source).arcsec})
+        frame["type"] = (pd.Series(np.asarray(found[type_column]).astype(str)).str.strip().to_numpy()
+                         if type_column else "")
+        rows.append(frame)
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=["tic_id", "sep_arcsec", "type"])
+
+
+def _simbad_matches(positions: pd.DataFrame, radius_arcsec: float, batch: int = 2000) -> pd.DataFrame:
+    """SIMBAD objects within radius_arcsec: one row per (star, object, any of its object types)."""
+    from astropy.table import Table
+    from astroquery.simbad import SimbadClass
+    query = f"""SELECT c.tic_id, b.main_id, b.otype AS main_type, o.otype AS any_type,
+        DISTANCE(POINT('ICRS', c.ra, c.dec), POINT('ICRS', b.ra, b.dec)) * 3600 AS sep_arcsec
+        FROM TAP_UPLOAD.cands AS c
+        JOIN basic AS b ON 1 = CONTAINS(POINT('ICRS', b.ra, b.dec),
+                                         CIRCLE('ICRS', c.ra, c.dec, {radius_arcsec / 3600.0}))
+        LEFT JOIN otypes AS o ON o.oidref = b.oid"""
+
+    def run(server: str, upload: Table):
+        simbad = SimbadClass()
+        simbad.server = server
+        return simbad.query_tap(query, cands=upload, maxrec=2_000_000, async_job=True).to_pandas()
+
+    stars = positions.dropna(subset=["ra", "dec"])[["tic_id", "ra", "dec"]]
+    frames = []
+    for start in range(0, len(stars), batch):
+        upload = Table.from_pandas(stars.iloc[start:start + batch].reset_index(drop=True))
+        frames.append(_with_mirrors("simbad", SIMBAD_SERVERS, lambda server: run(server, upload)))
+    return pd.concat(frames, ignore_index=True)
 
 
 def is_eclipsing_type(value) -> bool:
@@ -90,22 +176,6 @@ def is_eclipsing_type(value) -> bool:
         return False
     tokens = [t.strip().rstrip(":").upper() for t in value.replace("+", "/").replace("|", "/").split("/")]
     return any(t in ECLIPSING_TYPES for t in tokens)
-
-
-def _type_column(frame: pd.DataFrame):
-    names = [c for c in frame.columns if c.lower() in ("type", "vartype", "var_type", "main_type")]
-    names = names or [c for c in frame.columns if "type" in c.lower()]
-    return names[0] if names else None
-
-
-def _xmatch(positions: pd.DataFrame, catalog: str, radius_arcsec: float) -> pd.DataFrame:
-    from astropy import units as u
-    from astropy.table import Table
-    from astroquery.xmatch import XMatch
-    upload = Table.from_pandas(positions[["tic_id", "ra", "dec"]].dropna())
-    result = XMatch.query(cat1=upload, cat2=catalog, max_distance=radius_arcsec * u.arcsec,
-                          colRA1="ra", colDec1="dec")
-    return result.to_pandas()
 
 
 def crossmatch(tics: list[int], same_star_arcsec: float = 5.0, neighbor_arcsec: float = 42.0,
@@ -144,9 +214,9 @@ def crossmatch(tics: list[int], same_star_arcsec: float = 5.0, neighbor_arcsec: 
         out.table["in_kepler_koi"] = False
         out.checked["kepler_koi"] = 0
 
-    for name, (catalog, id_column, _) in VIZIER_ID_CATALOGS.items():
+    for name, (tables, id_column, _) in VIZIER_ID_CATALOGS.items():
         try:
-            ids = _vizier_ids(catalog, id_column)
+            ids = _vizier_ids(tables, id_column)
             if id_column == "KIC":
                 mark(name, set(kic.tic_id[kic.kic.astype("int64").isin(list(ids))]) if len(kic) else set())
             else:
@@ -155,43 +225,34 @@ def crossmatch(tics: list[int], same_star_arcsec: float = 5.0, neighbor_arcsec: 
             out.failed[name] = f"{type(exc).__name__}: {exc}"
 
     have_positions = out.table.ra.notna().any()
-    for name, (catalog, _) in POSITION_CATALOGS.items():
+    for name, ((table_name, type_column), _) in POSITION_CATALOGS.items():
         if not have_positions:
             out.failed[name] = "no positions"
             continue
         try:
-            matches = _xmatch(out.table, catalog, neighbor_arcsec)
-            type_col = _type_column(matches)
-            if name == "gaia_dr3_eb":
-                matches["eclipsing"] = True
-            elif type_col:
-                matches["eclipsing"] = matches[type_col].map(is_eclipsing_type)
-            else:
-                raise RuntimeError("no variability-type column in the result")
-            same = matches[matches.angDist <= same_star_arcsec].sort_values("angDist")
-            if type_col:
-                out.table[f"{name}_type"] = out.table.tic_id.map(same.drop_duplicates("tic_id")
-                                                                 .set_index("tic_id")[type_col])
-            excluded = same if exclude_all_variables else same[same.eclipsing]
+            matches = _cone_matches(out.table, table_name, type_column, neighbor_arcsec)
+            matches["eclipsing"] = True if type_column is None else matches.type.map(is_eclipsing_type)
+            same = matches[matches.sep_arcsec <= same_star_arcsec].sort_values("sep_arcsec")
+            if type_column:
+                out.table[f"{name}_type"] = out.table.tic_id.map(
+                    same.drop_duplicates("tic_id").set_index("tic_id").type)
+            excluded = same if exclude_all_variables else same[same.eclipsing.astype(bool)]
             mark(name, set(excluded.tic_id))
-            neighbors = matches[(matches.angDist > same_star_arcsec) & matches.eclipsing]
+            neighbors = matches[(matches.sep_arcsec > same_star_arcsec) & matches.eclipsing.astype(bool)]
             out.table[f"near_{name}"] = out.table.tic_id.isin(neighbors.tic_id)
         except Exception as exc:
             out.failed[name] = f"{type(exc).__name__}: {exc}"
 
     if have_positions:
         try:
-            matches = _xmatch(out.table, "simbad", same_star_arcsec)
-            type_columns = [c for c in matches.columns if "type" in c.lower()]
-            if not type_columns:
-                raise RuntimeError("no object-type column in the SIMBAD result")
-            matches = matches.sort_values("angDist")
-            types = matches[type_columns].astype(str).agg("|".join, axis=1)
-            explains = types.apply(lambda s: bool(SIMBAD_EXPLAINING_TYPES & {t.strip() for t in s.split("|")}))
-            main_col = _type_column(matches) or type_columns[0]
-            out.table["simbad_type"] = out.table.tic_id.map(matches.drop_duplicates("tic_id")
-                                                             .set_index("tic_id")[main_col])
-            mark("simbad", set(matches.tic_id if exclude_all_variables else matches.tic_id[explains]))
+            matches = _simbad_matches(out.table, same_star_arcsec).sort_values("sep_arcsec")
+            types = matches.groupby("tic_id").agg(
+                main_type=("main_type", "first"),
+                any_types=("any_type", lambda t: {str(x).strip() for x in t if pd.notna(x)}))
+            excluding = SIMBAD_VARIABLE_TYPES if exclude_all_variables else SIMBAD_EXPLAINING_TYPES
+            types["excluded"] = types.any_types.apply(lambda t: bool(excluding & t))
+            out.table["simbad_type"] = out.table.tic_id.map(types.main_type)
+            mark("simbad", set(types.index[types.excluded]))
         except Exception as exc:
             out.failed["simbad"] = f"{type(exc).__name__}: {exc}"
 

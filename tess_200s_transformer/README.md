@@ -317,8 +317,8 @@ files, so the final ranking uses exactly the training-time input.
    than one in a single sector.
 4. The stars that remain are checked against more catalogs (`planetfinder/crossmatch.py`), and any
    star listed in one is moved to `known_elsewhere.csv`:
-   - by TIC ID: ExoFOP community TOIs (CTOIs), TESS Ten Thousand EBs (Kostov et al. 2025),
-     Planet Hunters TESS candidates (Eisner et al. 2021);
+   - by TIC ID: ExoFOP community TOIs (CTOIs, where Planet Hunters TESS posts its candidates) and
+     TESS Ten Thousand EBs (Kostov et al. 2025);
    - by KIC ID: Kepler Objects of Interest and the Kepler EB catalog (Kirk et al. 2016);
    - by position (within 5"): Gaia DR3 eclipsing binaries, AAVSO VSX, ASAS-SN variables, SIMBAD.
 
@@ -328,7 +328,8 @@ files, so the final ranking uses exactly the training-time input.
    eclipsing binary 5-42" away (one to two TESS pixels) is a possible blend: the star is kept and
    `near_known_variable` is set. `crossmatch_summary.txt` lists every catalog with its match count,
    or `NOT CHECKED` and the reason if a service could not be reached, so a missing check is never
-   silent. `--skip-crossmatch` turns this step off.
+   silent. VizieR and SIMBAD are queried at CDS with the Harvard mirrors as fallback.
+   `--skip-crossmatch` turns this step off.
 5. The list is ranked by number of flagged sectors, then score, and the top candidates' light
    curves are plotted.
 
