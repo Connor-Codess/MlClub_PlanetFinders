@@ -87,6 +87,21 @@ def load_lightcurve(tic: int, sector: int) -> dict:
             "col": col[keep], "row": row[keep]}
 
 
+def sectors_on_mast(tic: int, sectors=range(1, 100)) -> list[int]:
+    """Every sector with a TESS-SPOC light curve of this star (1800 s, 600 s or 200 s cadence)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def exists(sector):
+        try:
+            s3_client().head_object(Bucket=BUCKET, Key=lc_key(tic, sector))
+            return sector
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return [s for s in pool.map(exists, sectors) if s is not None]
+
+
 def load_pixels(tic: int, sector: int):
     """Time, pixel cube and target position of a target pixel file.
 
@@ -191,9 +206,10 @@ def bls_search(time: np.ndarray, flux: np.ndarray, err: np.ndarray) -> dict:
             "periodogram": (np.asarray(power.period), np.asarray(power.power))}
 
 
-def event_coverage(time: np.ndarray, epoch: float, duration: float,
-                   cadence_days: float = 200 / 86400) -> dict:
+def event_coverage(time: np.ndarray, epoch: float, duration: float, cadence_days=None) -> dict:
     """Fraction of expected cadences present during a dip and in one duration before and after it."""
+    if cadence_days is None:
+        cadence_days = float(np.median(np.diff(time))) if len(time) > 1 else 200 / 86400
     expected = duration / cadence_days
     during = np.abs(time - epoch) < duration / 2
     before = (time > epoch - 1.5 * duration) & (time <= epoch - 0.5 * duration)
@@ -264,7 +280,7 @@ def planet_radius_rj(depth: float, star: dict):
     return float(r_star * np.sqrt(depth * (c + 1)) * R_SUN_IN_R_JUP)
 
 
-def stellar_parameters(tics: list[int], log=print) -> pd.DataFrame:
+def stellar_parameters(tics: list[int], log=print, with_gaia: bool = True) -> pd.DataFrame:
     """TIC radius and contamination, plus Gaia DR3 RV error and radius, one row per TIC.
 
     gaia_checked records whether the Gaia lookup succeeded for a star, so a failed lookup can be
@@ -287,7 +303,7 @@ def stellar_parameters(tics: list[int], log=print) -> pd.DataFrame:
     stars["gaia_rv_error"] = np.nan
     stars["gaia_rad"] = np.nan
     stars["gaia_dr3_source"] = ""
-    return add_gaia_parameters(stars, log=log)
+    return add_gaia_parameters(stars, log=log) if with_gaia else stars
 
 
 def add_gaia_parameters(stars: pd.DataFrame, log=print, workers: int = 8) -> pd.DataFrame:
@@ -302,7 +318,9 @@ def add_gaia_parameters(stars: pd.DataFrame, log=print, workers: int = 8) -> pd.
     log(f"  Gaia DR3 lookup for {len(todo):,} stars in {len(chunks)} batches")
     failed = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for chunk, result in zip(chunks, pool.map(_gaia_chunk_or_none, chunks)):
+        for i, (chunk, result) in enumerate(zip(chunks, pool.map(_gaia_chunk_or_none, chunks)), 1):
+            if i % 5 == 0 or i == len(chunks):
+                log(f"    Gaia batch {i}/{len(chunks)}")
             if result is None:
                 failed += len(chunk)
                 continue
@@ -340,8 +358,8 @@ def gaia_parameters(stars: pd.DataFrame, radius_arcsec: float = 3.0) -> pd.DataF
     for catalog, columns in (("I/355/gaiadr3", ["Source", "e_RV", "Gmag", "+_r"]),
                              ("I/355/paramp", ["Source", "Rad", "Rad-Flame", "+_r"])):
         result = _with_mirrors("vizier", VIZIER_SERVERS, lambda server: _vizier(
-            server, row_limit=-1, columns=columns, timeout=120).query_region(
-                coords, radius=radius_arcsec * u.arcsec, catalog=catalog), attempts=3)
+            server, row_limit=-1, columns=columns, timeout=90).query_region(
+                coords, radius=radius_arcsec * u.arcsec, catalog=catalog), attempts=2)
         tables[catalog] = result[catalog].to_pandas() if catalog in result.keys() else pd.DataFrame()
     main, params = tables["I/355/gaiadr3"], tables["I/355/paramp"]
     if not len(main):
@@ -545,20 +563,6 @@ def _vet_single(tic, searches, single_sectors, observed_sectors, star, result, p
                   gaia_rv_error=star.get("gaia_rv_error", np.nan))
     plot.update(best_sector=best_sector, searches=searches)
 
-    # Other sectors: more dips of similar depth and duration (Section 6.2, step 4).
-    repeats = []
-    for sector in sorted(set(observed_sectors) | set(searches)):
-        if sector == best_sector:
-            continue
-        try:
-            other = searches[sector]["lc"] if sector in searches else load_lightcurve(tic, sector)
-        except Exception:
-            continue
-        found = single_event(other["time"], detrend(other["time"], other["flux"], SINGLE_DETREND_WINDOW_DAYS),
-                             other["err"], durations=[ev["duration"]])
-        if found["snr"] >= MIN_SNR and 0.5 <= found["depth"] / ev["depth"] <= 2:
-            repeats.append(f"s{sector}@{found['epoch']:.3f}")
-    result["repeat_events"] = ",".join(repeats)
 
     reasons = []
     if (coverage["coverage_during"] < 0.75 or coverage["coverage_before"] < 0.5
@@ -572,6 +576,33 @@ def _vet_single(tic, searches, single_sectors, observed_sectors, star, result, p
     rv_error = star.get("gaia_rv_error", np.nan)
     if np.isfinite(rv_error if rv_error is not None else np.nan) and rv_error > MAX_RV_ERROR_KMS:
         reasons.append(f"GAIA_RV_ERROR_{rv_error:.2f}_KMS")
+    # Other sectors are only searched for stars that are still candidates.
+    if not reasons:
+        # Other sectors: more dips of similar depth and duration (Section 6.2, step 4). Every TESS-SPOC
+        # sector of the star is checked, including earlier ones at 600 s and 1800 s cadence, and a
+        # repeat must pass the same coverage rule as the main dip (ramps at gaps are common).
+        try:
+            all_sectors = sectors_on_mast(tic)
+        except Exception:
+            all_sectors = []
+        all_sectors = sorted(set(all_sectors) | set(observed_sectors) | set(searches))
+        repeats = []
+        for sector in all_sectors:
+            if sector == best_sector:
+                continue
+            try:
+                other = searches[sector]["lc"] if sector in searches else load_lightcurve(tic, sector)
+            except Exception:
+                continue
+            found = single_event(other["time"], detrend(other["time"], other["flux"], SINGLE_DETREND_WINDOW_DAYS),
+                                 other["err"], durations=[ev["duration"]])
+            if not (found["snr"] >= MIN_SNR and 0.5 <= found["depth"] / ev["depth"] <= 2):
+                continue
+            cov = event_coverage(other["time"], found["epoch"], found["duration"])
+            if cov["coverage_during"] >= 0.75 and cov["coverage_before"] >= 0.5 and cov["coverage_after"] >= 0.5:
+                repeats.append(f"s{sector}@{found['epoch']:.3f}")
+        result["sectors_checked"] = ",".join(map(str, all_sectors))
+        result["repeat_events"] = ",".join(repeats)
     result.update(status="fail" if reasons else "pass", reason="---".join(reasons))
     return result, plot
 

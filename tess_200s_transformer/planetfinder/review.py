@@ -63,6 +63,7 @@ def _text_panel(ax, result: dict, star: dict):
                   f"centroid shift {_fmt(result.get('centroid_shift_pixels'), '.4f')} px "
                   f"(probability {_fmt(result.get('centroid_shift_probability'), '.3f')})",
                   f"implied source offset {_fmt(result.get('source_offset_pixels'), '.2f')} px",
+                  f"TESS-SPOC sectors searched: {result.get('sectors_checked') or 'n/a'}",
                   f"similar dips in other sectors: {result.get('repeat_events') or 'none'}"]
     if result.get("reason"):
         lines += ["", f"note: {result['reason']}"]

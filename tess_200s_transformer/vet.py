@@ -55,6 +55,29 @@ def vet_and_save(tic: int, flagged: list[int], observed: list[int], star: dict, 
     return {"tic_id": tic, "status": result["status"], "track": result["track"]}
 
 
+def run(tics: list[int], candidates: pd.DataFrame, stellar: pd.DataFrame, observed: pd.Series,
+        out: Path, args) -> None:
+    jobs = []
+    for tic in tics:
+        flagged = [int(s) for s in str(candidates.loc[tic, "flagged_sectors"]).split(",") if s.strip()]
+        star = stellar.loc[tic].to_dict() if tic in stellar.index else {}
+        jobs.append((tic, flagged, [int(s) for s in observed.get(tic, flagged)], star, str(out),
+                     not args.no_pixels))
+    start, finished, passed = time.time(), 0, 0
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        futures = [pool.submit(vet_and_save, *job) for job in jobs]
+        for future in as_completed(futures):
+            try:
+                passed += future.result()["status"] == "pass"
+            except Exception as exc:
+                log(f"  worker error: {type(exc).__name__}: {exc}")
+            finished += 1
+            if finished % 25 == 0 or finished == len(jobs):
+                rate = finished / (time.time() - start)
+                log(f"  vetted {finished:,}/{len(jobs):,}, passed {passed:,} "
+                    f"({rate * 60:.0f} stars/min, about {(len(jobs) - finished) / rate / 60:.0f} min left)")
+
+
 def step_of(row) -> str:
     """Which vetting step removed a star, for the summary."""
     reason = str(row.reason or "")
@@ -146,56 +169,41 @@ def main() -> int:
         stellar["gaia_checked"] = stellar.get("gaia_rv_error", pd.Series(np.nan, index=stellar.index)).notna()
     missing = [int(t) for t in candidates.index if int(t) not in stellar.index]
     if missing:
-        log(f"Looking up stellar parameters (TIC, Gaia DR3) for {len(missing):,} stars")
-        stellar = pd.concat([stellar, stellar_parameters(missing, log=log)])
+        # TIC only here; Gaia DR3 is slow and only matters for stars that pass (see below).
+        log(f"Looking up TIC stellar parameters for {len(missing):,} stars")
+        stellar = pd.concat([stellar, stellar_parameters(missing, log=log, with_gaia=False)])
         stellar = stellar[~stellar.index.duplicated(keep="last")]
         stellar.to_csv(stellar_file)
-    unchecked = stellar.index[~stellar.gaia_checked.astype(bool)].intersection(candidates.index)
-    revet = set()
-    if len(unchecked):
-        log(f"Retrying the Gaia DR3 lookup for {len(unchecked):,} stars")
-        stellar = add_gaia_parameters(stellar, log=log)
-        stellar.to_csv(stellar_file)
-        # Stars vetted without Gaia data whose result can depend on it: single transits (RV cut)
-        # and stars with no TIC radius (Gaia radius fallback).
-        for tic in [t for t in unchecked if bool(stellar.at[t, "gaia_checked"])]:
-            path = out / "stars" / f"{tic}.json"
-            if path.exists():
-                result = json.loads(path.read_text())
-                if result.get("track") == "single" or result.get("rp_rj") is None:
-                    revet.add(int(tic))
-        if revet:
-            log(f"Re-vetting {len(revet):,} stars now that their Gaia data is available")
 
     done = {int(p.stem) for p in (out / "stars").glob("*.json")}
-    todo = [int(t) for t in candidates.index if args.redo or int(t) not in done or int(t) in revet]
+    todo = [int(t) for t in candidates.index if args.redo or int(t) not in done]
     log(f"{len(candidates):,} candidates; {len(candidates) - len(todo):,} already vetted; {len(todo):,} to go")
-
     if todo:
         scores = pd.concat([pd.read_parquet(p, columns=["tic_id", "sector"])
                             for p in sorted((search / "scores").glob("*.parquet"))], ignore_index=True)
         observed = scores[scores.tic_id.isin(todo)].groupby("tic_id").sector.apply(lambda s: sorted(set(s)))
+        run(todo, candidates, stellar, observed, out, args)
 
-        jobs = []
-        for tic in todo:
-            flagged = [int(s) for s in str(candidates.loc[tic, "flagged_sectors"]).split(",") if s.strip()]
-            star = stellar.loc[tic].to_dict() if tic in stellar.index else {}
-            jobs.append((tic, flagged, [int(s) for s in observed.get(tic, flagged)], star, str(out),
-                         not args.no_pixels))
-
-        start, finished, passed = time.time(), 0, 0
-        with ProcessPoolExecutor(max_workers=args.workers) as pool:
-            futures = [pool.submit(vet_and_save, *job) for job in jobs]
-            for future in as_completed(futures):
-                try:
-                    passed += future.result()["status"] == "pass"
-                except Exception as exc:
-                    log(f"  worker error: {type(exc).__name__}: {exc}")
-                finished += 1
-                if finished % 25 == 0 or finished == len(jobs):
-                    rate = finished / (time.time() - start)
-                    log(f"  vetted {finished:,}/{len(jobs):,}, passed {passed:,} "
-                        f"({rate * 60:.0f} stars/min, about {(len(jobs) - finished) / rate / 60:.0f} min left)")
+    # Gaia DR3 can only remove a star (the RV-error cut for single transits, and the radius cut for
+    # stars with no TIC radius), so it is looked up only for stars that passed and need it, and
+    # those are re-vetted with it.
+    results = {int(p.stem): json.loads(p.read_text()) for p in (out / "stars").glob("*.json")}
+    need = [t for t, r in results.items()
+            if t in candidates.index and r.get("status") == "pass"
+            and (r.get("track") == "single" or r.get("rp_rj") is None)
+            and not bool(stellar.at[t, "gaia_checked"])]
+    if need:
+        log(f"Looking up Gaia DR3 for the {len(need):,} passing stars that need it")
+        subset = add_gaia_parameters(stellar.loc[need].copy(), log=log)
+        for column in subset.columns:
+            stellar.loc[need, column] = subset[column]
+        stellar.to_csv(stellar_file)
+        revet = [t for t in need if bool(stellar.at[t, "gaia_checked"])]
+        if revet:
+            log(f"Re-vetting {len(revet):,} stars with their Gaia data")
+            run(revet, candidates, stellar, pd.Series(dtype=object), out, args)
+        if len(revet) < len(need):
+            log(f"  {len(need) - len(revet):,} stars still lack Gaia data; rerun later to retry them")
 
     summarize(out)
     log(f"Wrote {out / 'vetting.csv'}")

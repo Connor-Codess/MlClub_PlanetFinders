@@ -364,7 +364,10 @@ python vet.py --search-dir search/run1
 
 **Single-transit signals:** the deepest single dip, the same radius cut, a centroid check that the
 dip is on the target, the paper's cut on Gaia DR3 radial-velocity error (above 2 km/s), and a search
-of the star's other sectors for more dips of the same depth.
+of every TESS-SPOC sector of the star on MAST (back to Sector 1) for more dips of the same depth.
+Gaia DR3 is slow to query and can only remove a star, so it is looked up after vetting, only for
+the stars that passed and need it (single transits, and stars with no TIC radius), which are then
+re-vetted with it.
 
 **DAVE on 200 s data.** DAVE is Python 2 code whose TESS pipeline only reads SPOC 2-minute and
 eleanor light curves, so `planetfinder/dave/` carries the parts that make its decision, ported to
