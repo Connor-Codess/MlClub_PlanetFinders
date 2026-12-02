@@ -155,17 +155,34 @@ def snr_without_deepest(time: np.ndarray, flux: np.ndarray, period: float, epoch
     return float((baseline - np.mean(flux[rest])) / (noise / np.sqrt(rest.sum()))) if noise > 0 else 0.0
 
 
+def bin_light_curve(time: np.ndarray, flux: np.ndarray, err: np.ndarray, width_days: float):
+    """Inverse-variance weighted bins, used to speed up the BLS period search."""
+    k = np.floor((time - time[0]) / width_days).astype(int)
+    w = 1 / err ** 2
+    total = np.bincount(k, w)
+    keep = total > 0
+    return (np.bincount(k, time * w)[keep] / total[keep], np.bincount(k, flux * w)[keep] / total[keep],
+            1 / np.sqrt(total[keep]))
+
+
 def bls_search(time: np.ndarray, flux: np.ndarray, err: np.ndarray) -> dict:
+    """BLS period search.
+
+    The period grid is searched on 10-minute bins (the shortest trial duration is 43 minutes) with
+    astropy's grid spacing doubled, which keeps the accumulated phase error under half the shortest
+    duration across a sector; the depth, SNR and transit counts are then measured on the unbinned data.
+    """
     from astropy.timeseries import BoxLeastSquares
     time, flux, err = _finite(time, flux, err)
     span = time.max() - time.min()
-    bls = BoxLeastSquares(time, flux, dy=err)
-    periods = bls.autoperiod(BLS_DURATIONS, minimum_period=MIN_PERIOD, maximum_period=span / 2,
-                             frequency_factor=1.0)
-    power = bls.power(periods, BLS_DURATIONS, objective="snr")
+    tb, fb, eb = bin_light_curve(time, flux, err, 10 / 1440)
+    search = BoxLeastSquares(tb, fb, dy=eb)
+    periods = search.autoperiod(BLS_DURATIONS, minimum_period=MIN_PERIOD, maximum_period=span / 2,
+                                frequency_factor=2.0)
+    power = search.power(periods, BLS_DURATIONS, objective="snr")
     best = int(np.nanargmax(power.power))
     period, epoch, duration = float(power.period[best]), float(power.transit_time[best]), float(power.duration[best])
-    stats = bls.compute_stats(period, duration, epoch)
+    stats = BoxLeastSquares(time, flux, dy=err).compute_stats(period, duration, epoch)
     depth, depth_err = (float(v) for v in stats["depth"])
     return {"period": period, "epoch": epoch, "duration": duration, "depth": depth,
             "snr": depth / depth_err if depth_err > 0 else 0.0,
@@ -410,7 +427,9 @@ def vet_multi_sector(tic: int, lc: dict, search: dict, with_pixels: bool) -> dic
         out["robovet_disposition"] = "not run"
         out["robovet_reasons"] = f"modshift error: {exc}"
     out.update(sweet(lc["time"], flux, search["period"], fit["epoch"], fit["duration"]))
-    if with_pixels:
+    # The pixel file (about 30 MB) is only needed if the flux tests passed: any failure already
+    # rejects the star.
+    if with_pixels and out.get("robovet_disposition") != "false positive":
         try:
             time, cube, target = load_pixels(tic, lc["sector"])
             cents = per_transit_centroids(time, cube, search["period"], fit["epoch"], fit["duration"])
@@ -488,10 +507,11 @@ def _vet_multi(tic, searches, multi_sectors, star, with_pixels, result, plot):
     if np.isfinite(rp) and rp > MAX_RADIUS_RJ:
         result.update(status="fail", reason=f"RADIUS_{rp:.2f}_RJ_ABOVE_{MAX_RADIUS_RJ}")
         return result, plot
-    sector_results = []
-    for sector in multi_sectors:
+    sector_results, star_failed = [], False
+    for sector in sorted(multi_sectors, key=lambda s: s != best_sector):
         v = searches[sector]
-        sector_result = vet_multi_sector(tic, v["lc"], v["bls"], with_pixels)
+        sector_result = vet_multi_sector(tic, v["lc"], v["bls"], with_pixels and not star_failed)
+        star_failed |= sector_result["sector_fail"]
         plot["sectors"][sector] = {"model": sector_result.pop("_model", None),
                                    "flux": sector_result.pop("_flux", None),
                                    "images": sector_result.pop("_images", None)}

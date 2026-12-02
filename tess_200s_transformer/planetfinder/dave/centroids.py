@@ -131,12 +131,18 @@ def per_transit_centroids(time: np.ndarray, cube: np.ndarray, period: float, epo
 
 
 def probability_of_offset(x: np.ndarray, y: np.ndarray):
-    """Probability that the mean offset is inconsistent with zero (covar.computeProbabilityOfObservedOffset)."""
-    if len(x) < 2:
-        raise ValueError("Need at least two points to compute probability of offset")
+    """Probability that the mean offset is inconsistent with zero (covar.computeProbabilityOfObservedOffset).
+
+    DAVE accepts two transits, but the covariance of two points in two dimensions is singular (one
+    eigenvalue is zero), which makes any offset look infinitely significant. Three are required here.
+    """
+    if len(x) < 3:
+        raise ValueError("need at least three transits to compute the probability of an offset")
     mu = np.array([np.mean(x), np.mean(y)])
     cov = np.cov(x, y) / np.sqrt(len(x))
     eigenvalues, eigenvectors = np.linalg.eigh(cov)
+    if eigenvalues.min() <= 0:
+        raise ValueError("the per-transit centroids are degenerate")
     offset = np.array([np.dot(-mu, eigenvectors[:, 0]), np.dot(-mu, eigenvectors[:, 1])])
     s = np.sum((offset / np.sqrt(eigenvalues)) ** 2)
     return float(chi2.cdf(s, 2)), float(s)
