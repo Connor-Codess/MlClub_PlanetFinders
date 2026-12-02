@@ -315,7 +315,21 @@ files, so the final ranking uses exactly the training-time input.
 3. Each star's sectors are combined: highest score, and how many sectors scored above the threshold
    (chosen on validation by `evaluate.py`). A signal in several sectors is far more convincing
    than one in a single sector.
-4. The list is ranked by number of flagged sectors, then score, and the top candidates' light
+4. The stars that remain are checked against more catalogs (`planetfinder/crossmatch.py`), and any
+   star listed in one is moved to `known_elsewhere.csv`:
+   - by TIC ID: ExoFOP community TOIs (CTOIs), TESS Ten Thousand EBs (Kostov et al. 2025),
+     Planet Hunters TESS candidates (Eisner et al. 2021);
+   - by KIC ID: Kepler Objects of Interest and the Kepler EB catalog (Kirk et al. 2016);
+   - by position (within 5"): Gaia DR3 eclipsing binaries, AAVSO VSX, ASAS-SN variables, SIMBAD.
+
+   Variable-star catalogs also list rotating and pulsating stars, and planets orbit those too, so
+   only eclipsing, ellipsoidal, spectroscopic-binary and planet types are excluded; other types are
+   kept and shown in the `*_type` columns (`--exclude-all-variables` excludes them as well). A known
+   eclipsing binary 5-42" away (one to two TESS pixels) is a possible blend: the star is kept and
+   `near_known_variable` is set. `crossmatch_summary.txt` lists every catalog with its match count,
+   or `NOT CHECKED` and the reason if a service could not be reached, so a missing check is never
+   silent. `--skip-crossmatch` turns this step off.
+5. The list is ranked by number of flagged sectors, then score, and the top candidates' light
    curves are plotted.
 
 As a sanity check it reports what fraction of known planet hosts were flagged. Candidates still need
@@ -323,7 +337,8 @@ vetting before they mean anything: the paper followed the model with a period se
 radius estimate from the transit depth, a centroid-offset check, and human review.
 
 Outputs in the search folder: `scores/` (one score per light curve), `top/` (preprocessed arrays of
-the highest scorers), `exact_scores.csv`, `candidates.csv`, `candidate_plots/`.
+the highest scorers), `exact_scores.csv`, `candidates.csv`, `known_elsewhere.csv`,
+`crossmatch_summary.txt`, `candidate_plots/`.
 
 ---
 

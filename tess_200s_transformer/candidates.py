@@ -6,7 +6,10 @@
    the final scores use exactly the training-time input (see planetfinder/mast.py for why).
 3. Combine each star's sectors: highest score, and in how many sectors it scored above the
    threshold. A signal seen in several sectors is far more convincing than one seen once.
-4. Rank, write candidates.csv, and plot the top candidates' light curves.
+4. Check the remaining stars against more catalogs (planetfinder/crossmatch.py): ExoFOP CTOIs,
+   Kepler KOIs and EBs, TESS Ten Thousand EBs, Gaia DR3 EBs, VSX and ASAS-SN variables, Planet
+   Hunters TESS, and SIMBAD. Matches go to known_elsewhere.csv instead of candidates.csv.
+5. Rank, write candidates.csv, and plot the top candidates' light curves.
 
 Example:
     python candidates.py --search-dir search/run1 --run-dir runs/run1 --checkpoint runs/run1/best.pt
@@ -28,6 +31,7 @@ import torch
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+from planetfinder.crossmatch import POSITION_CATALOGS, VIZIER_ID_CATALOGS, crossmatch  # noqa: E402
 from planetfinder.inference import amp_dtype, get_device, load_model  # noqa: E402
 from planetfinder.mast import fetch_arrays  # noqa: E402
 from planetfinder.preprocess import DataQualityError, preprocess  # noqa: E402
@@ -129,6 +133,14 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--threads", type=int, default=32, help="parallel downloads from MAST")
     parser.add_argument("--plots", type=int, default=50, help="plot this many top candidates")
+    parser.add_argument("--skip-crossmatch", action="store_true", help="skip the extra catalog checks")
+    parser.add_argument("--same-star-arcsec", type=float, default=5.0,
+                        help="position match radius that counts as the same star")
+    parser.add_argument("--neighbor-arcsec", type=float, default=42.0,
+                        help="flag known eclipsing binaries within this radius (about two TESS pixels) as possible blends")
+    parser.add_argument("--exclude-all-variables", action="store_true",
+                        help="also exclude stars listed as rotating or pulsating variables (default: only "
+                             "eclipsing, ellipsoidal, spectroscopic-binary or planet types are excluded)")
     parser.add_argument("--cache-dir", default="hf_cache")
     args = parser.parse_args()
 
@@ -181,9 +193,35 @@ def main() -> int:
 
     candidates = stars[~stars.known & (stars.n_flagged_sectors > 0)].sort_values(
         ["n_flagged_sectors", "max_score"], ascending=False)
-    candidates.drop(columns=[c for c in candidates.columns if c.startswith("known")]).to_csv(search / "candidates.csv")
-    log(f"New candidates (unknown stars flagged in at least one sector): {len(candidates):,}; "
-        f"flagged in 2+ sectors: {(candidates.n_flagged_sectors >= 2).sum():,}")
+    candidates = candidates.drop(columns=[c for c in candidates.columns if c.startswith("known")])
+    log(f"Flagged stars not in the TOI, confirmed-planet or TESS-EBs catalogs: {len(candidates):,}")
+
+    if not args.skip_crossmatch and len(candidates):
+        log("Checking them against more catalogs (CTOIs, KOIs, EB and variable-star catalogs, SIMBAD)")
+        result = crossmatch(candidates.index.tolist(), args.same_star_arcsec, args.neighbor_arcsec,
+                            exclude_all_variables=args.exclude_all_variables, log=log)
+        summary = [f"Catalogs checked ({len(candidates):,} stars):"]
+        names = {**{k: v[2] for k, v in VIZIER_ID_CATALOGS.items()}, **{k: v[1] for k, v in POSITION_CATALOGS.items()},
+                 "ctoi": "ExoFOP community TOIs (CTOIs)", "kepler_koi": "Kepler Objects of Interest",
+                 "simbad": "SIMBAD (binary or planet types)"}
+        for key, n in result.checked.items():
+            summary.append(f"  {names.get(key, key):48s} {n:6,} matches")
+        for key, reason in result.failed.items():
+            summary.append(f"  {names.get(key, key):48s} NOT CHECKED: {reason[:120]}")
+        for line in summary:
+            log(line)
+        (search / "crossmatch_summary.txt").write_text("\n".join(summary) + "\n")
+        table = result.table.set_index("tic_id")
+        candidates = candidates.join(table, how="left")
+        elsewhere = candidates[candidates.known_elsewhere.fillna(False).astype(bool)]
+        elsewhere.to_csv(search / "known_elsewhere.csv")
+        candidates = candidates[~candidates.known_elsewhere.fillna(False).astype(bool)]
+        log(f"Known in other catalogs: {len(elsewhere):,} (known_elsewhere.csv); "
+            f"within {args.neighbor_arcsec:.0f}\" of a known EB (possible blend, kept): "
+            f"{int(candidates.near_known_variable.fillna(False).astype(bool).sum()):,}")
+
+    candidates.to_csv(search / "candidates.csv")
+    log(f"New candidates: {len(candidates):,}; flagged in 2+ sectors: {(candidates.n_flagged_sectors >= 2).sum():,}")
 
     planets = stars[stars.known_confirmed_planet | stars.known_confirmed_toi]
     if len(planets):
